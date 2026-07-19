@@ -185,6 +185,9 @@ const buildTechnicianMatchTokens = (technician) =>
     .map((value) => String(value || "").trim().toLowerCase())
     .filter(Boolean);
 
+const isActiveTechnicianUser = (technician) =>
+  String(technician?.Status || "ACTIVE").trim().toUpperCase() === "ACTIVE";
+
 const isExpenseForTechnician = (expense, technician) => {
   const directTechnicianId = String(expense?.TechnicianId || expense?.technicianId || "").trim();
   const directTechnicianName = String(expense?.TechnicianName || expense?.technicianName || "").trim().toLowerCase();
@@ -2735,7 +2738,8 @@ exports.getTechnicianPayrollReport = async (req, res) => {
     const credentialsCollection = db.collection(collections.credentials);
     const expenseCollection = db.collection(collections.expense);
     const technicians = (await credentialsCollection.find({}).toArray()).filter((user) =>
-      ["TECHNICIAN", "EMPLOYEE"].includes(String(user.Type || "").trim().toUpperCase())
+      ["TECHNICIAN", "EMPLOYEE"].includes(String(user.Type || "").trim().toUpperCase()) &&
+      isActiveTechnicianUser(user)
     );
     const expenses = await expenseCollection.find({}).toArray();
 

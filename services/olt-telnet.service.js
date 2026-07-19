@@ -61,6 +61,18 @@ const normalizeSn = (value) =>
     .replace(/[^a-z0-9]/gi, "")
     .toUpperCase();
 
+const parseOnuNameFromLine = (line) => {
+  const value = String(line || "");
+  const match =
+    value.match(/\bproperty\s+description\s+\$\$([^$]+)\$\$/i) ||
+    value.match(/\b(?:ONU\s*)?Name\s*[:=]\s*([^,;|]+)/i) ||
+    value.match(/\b(?:User\s*)?(?:Description|Desc)\s*[:=]\s*([^,;|]+)/i);
+
+  return String(match?.[1] || "")
+    .trim()
+    .replace(/^["']|["']$/g, "");
+};
+
 const normalizePonPort = (value) => {
   const trimmed = String(value || "").trim();
   const match = trimmed.match(/^((?:gpon|epon))-(?:olt|onu)_(\d+\/\d+\/\d+)(?::\d+)?$/i);
@@ -195,6 +207,7 @@ const getOltConfig = () => {
     promptRegex: new RegExp(process.env.OLT_PROMPT_REGEX || "[>#]\\s*$"),
     timeoutMs: Number(process.env.OLT_TIMEOUT_MS || 60000),
     macCommand: String(process.env.OLT_SHOW_MAC_COMMAND || "show mac").trim(),
+    vlanCommand: String(process.env.OLT_SHOW_VLAN_COMMAND || "show vlan").trim(),
     baseInfoCommandTemplate: String(process.env.OLT_BASEINFO_COMMAND_TEMPLATE || "").trim(),
     fiberCommandTemplate: String(
       process.env.OLT_FIBER_COMMAND_TEMPLATE ||
@@ -241,6 +254,49 @@ const parseMacRows = (text) => {
   return rows;
 };
 
+const parseVlanRows = (text) => {
+  const rows = [];
+  const seen = new Set();
+
+  for (const line of String(text || "").split("\n")) {
+    const clean = line.trim();
+    if (
+      !clean ||
+      /^[-\s]+$/.test(clean) ||
+      /^ZXAN/i.test(clean) ||
+      /^%/.test(clean) ||
+      /vlan\s*id|vid|name|status|type/i.test(clean)
+    ) {
+      continue;
+    }
+
+    const match = clean.match(/\b([1-9]\d{0,3})\b/);
+    if (!match) continue;
+
+    const vlanId = Number(match[1]);
+    if (!Number.isInteger(vlanId) || vlanId < 1 || vlanId > 4094 || seen.has(vlanId)) {
+      continue;
+    }
+
+    const tokens = clean.split(/\s+/).filter(Boolean);
+    const idIndex = tokens.findIndex((token) => Number(token) === vlanId);
+    const name = tokens[idIndex + 1] && !/^(active|inactive|enable|disable|static|dynamic)$/i.test(tokens[idIndex + 1])
+      ? tokens[idIndex + 1]
+      : "";
+    const status = tokens.find((token) => /^(active|inactive|enable|disable|up|down)$/i.test(token)) || "";
+
+    seen.add(vlanId);
+    rows.push({
+      vlanId,
+      name,
+      status,
+      rawLine: clean
+    });
+  }
+
+  return rows.sort((a, b) => a.vlanId - b.vlanId);
+};
+
 const parseOnuRows = (text, sourceCommand) => {
   const rows = [];
   const regex =
@@ -248,12 +304,19 @@ const parseOnuRows = (text, sourceCommand) => {
 
   let match;
   while ((match = regex.exec(text)) !== null) {
+    const lineStart = text.lastIndexOf("\n", match.index) + 1;
+    const lineEnd = text.indexOf("\n", match.index);
+    const sourceLine = text.slice(lineStart, lineEnd === -1 ? undefined : lineEnd);
+    const fiber = parseFiberReading(sourceLine);
     rows.push({
       oltPort: String(match[1] || "").trim(),
+      name: parseOnuNameFromLine(sourceLine),
       onuType: String(match[2] || "").trim(),
       mode: String(match[3] || "").trim(),
       authInfo: normalizeSn(match[4]),
       onuState: String(match[5] || "").trim(),
+      fiberRead: fiber.fiberRead,
+      fiberStatus: fiber.fiberStatus,
       sourceCommand
     });
   }
@@ -270,8 +333,10 @@ const parseOnuRows = (text, sourceCommand) => {
 
       const onlineStatus = String(stateMatch[2] || "").trim();
       const oamStatus = String(stateMatch[3] || "").trim();
+      const fiber = parseFiberReading(line);
       rows.push({
         oltPort,
+        name: parseOnuNameFromLine(line),
         macAddress: normalizeMac(stateMatch[4]),
         onuType: "",
         mode: "",
@@ -279,9 +344,118 @@ const parseOnuRows = (text, sourceCommand) => {
         onuState: `${onlineStatus} / ${oamStatus}`,
         onlineStatus,
         oamStatus,
+        fiberRead: fiber.fiberRead,
+        fiberStatus: fiber.fiberStatus,
         sourceCommand
       });
     }
+  }
+
+  return rows;
+};
+
+const parsePendingOnuRows = (text, sourceCommand, technology = "") => {
+  const rows = [];
+  const normalizedTechnology = String(technology || "").trim().toUpperCase();
+  const ignoredSnWords = new Set([
+    "AUTHINFO",
+    "AUTHORIZATION",
+    "COMPLETE",
+    "CONFIG",
+    "DETECTED",
+    "GPON",
+    "INFORMATION",
+    "INTERFACE",
+    "PASSWORD",
+    "RELATED",
+    "SERIAL",
+    "STATE",
+    "STATUS",
+    "TYPE",
+    "UNCFG",
+    "UNCONFIG",
+    "UNCONFIGURED",
+    "UNREGISTER"
+  ]);
+  const isValidPendingSn = (value) => {
+    const normalized = normalizeSn(value);
+    return (
+      /^[A-Z]{4}[A-Z0-9]{4,28}$/.test(normalized) &&
+      /\d/.test(normalized) &&
+      !ignoredSnWords.has(normalized)
+    );
+  };
+
+  for (const line of String(text || "").split("\n")) {
+    const clean = line.trim();
+    if (!clean || /^[-\s]+$/.test(clean) || /^ZXAN/i.test(clean)) {
+      continue;
+    }
+
+    if (
+      /^%/.test(clean) ||
+      /no\s+related\s+information/i.test(clean) ||
+      /no\s+information\s+to\s+show/i.test(clean) ||
+      /invalid\s+(input|command)/i.test(clean) ||
+      /marker\.invalid\s+command/i.test(clean)
+    ) {
+      continue;
+    }
+
+    if (
+      /OnuIndex/i.test(clean) ||
+      (/SN|MAC|Auth|Password|Type|State/i.test(clean) && !/\bSN:?\s*[A-Z0-9]{8,32}\b/i.test(clean))
+    ) {
+      continue;
+    }
+
+    const normalizedLine = clean.replace(/[|,;]/g, " ");
+    const tokens = normalizedLine.split(/\s+/).filter(Boolean);
+    const onuPortMatch = normalizedLine.match(/\b((?:gpon|epon)-onu_\d+\/\d+\/\d+(?::\d+)?)\b/i);
+    const ponPortMatch = normalizedLine.match(/\b((?:gpon|epon)-olt_\d+\/\d+\/\d+)\b/i);
+    const ponPathMatch = normalizedLine.match(/\b(\d+\/\d+\/\d+)\b/);
+    const snMatch =
+      normalizedLine.match(/\bSN:?\s*([A-Z0-9]{8,32})\b/i) ||
+      normalizedLine.match(/\b(SERIAL|AUTHINFO|PASSWORD|LOID)\s*:?\s*([A-Z0-9]{8,32})\b/i) ||
+      normalizedLine.match(/\b([A-Z]{4}[A-Z0-9]{4,28})\b/i);
+    const macMatch = normalizedLine.match(/\b([0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}|[0-9a-f]{2}(?::[0-9a-f]{2}){5})\b/i);
+    const matchedSn = normalizeSn(snMatch?.[2] || snMatch?.[1] || "");
+    const tokenSn = tokens.find((token) => isValidPendingSn(token));
+    const tokenMac = tokens.find((token) =>
+      /^([0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}|[0-9a-f]{2}(?::[0-9a-f]{2}){5})$/i.test(token)
+    );
+    const authInfo = isValidPendingSn(matchedSn) ? matchedSn : normalizeSn(tokenSn || "");
+    const macAddress = macMatch ? normalizeMac(macMatch[1]) : normalizeMac(tokenMac || "");
+    const inferredTechnology =
+      normalizedTechnology ||
+      (String(onuPortMatch?.[1] || ponPortMatch?.[1] || "").toUpperCase().startsWith("EPON") ? "EPON" : "") ||
+      (String(onuPortMatch?.[1] || ponPortMatch?.[1] || "").toUpperCase().startsWith("GPON") ? "GPON" : "");
+    const inferredPonPort =
+      String(ponPortMatch?.[1] || "").trim() ||
+      (ponPathMatch && inferredTechnology
+        ? `${inferredTechnology.toLowerCase()}-olt_${ponPathMatch[1]}`
+        : "");
+
+    if (!onuPortMatch && !inferredPonPort && !authInfo && !macAddress) {
+      continue;
+    }
+
+    const fiber = parseFiberReading(clean);
+    rows.push({
+      oltPort: String(onuPortMatch?.[1] || "").trim(),
+      ponPort: inferredPonPort,
+      name: parseOnuNameFromLine(clean),
+      authInfo,
+      macAddress,
+      onuType: "",
+      onuState: "PENDING",
+      status: "PENDING AUTHORIZATION",
+      technology: inferredTechnology,
+      fiberRead: fiber.fiberRead,
+      fiberStatus: fiber.fiberStatus,
+      sourceCommand,
+      rawLine: clean
+    });
   }
 
   return rows;
@@ -404,6 +578,53 @@ const parseFiberLength = (text) => {
   return distanceLine || "";
 };
 
+const parseRunningConfigOnuName = (text) => parseOnuNameFromLine(text);
+
+const formatProfileSpeed = (value) => {
+  const speed = Number(value);
+  if (!Number.isFinite(speed) || speed <= 0) return "";
+  if (speed >= 1000000) return `${speed / 1000000}G`;
+  if (speed >= 1000) return `${speed / 1000}M`;
+  return String(speed);
+};
+
+const parseRunningConfigDetails = (text) => {
+  const clean = String(text || "");
+  const servicePortMatch = clean.match(/\bservice-port\s+(\d+)\s+vport\s+(\d+)\s+user-vlan\s+(\S+)\s+vlan\s+(\d+)/i);
+  const upstreamMatch = clean.match(/\bsla\s+upstream\b[^\n]*?\bmaximum\s+(\d+)/i);
+  const downstreamMatch = clean.match(/\bsla\s+downstream\b[^\n]*?\bmaximum\s+(\d+)/i);
+  const userVlanToken = String(servicePortMatch?.[3] || "");
+  const vlanValue = String(servicePortMatch?.[4] || "");
+  const isNumericUserVlan = /^\d+$/.test(userVlanToken);
+  const vlanMatches = [...clean.matchAll(/\bvlan\s+(\d+)\b/gi)]
+    .map((match) => match[1])
+    .filter(Boolean);
+  const attachedVlans = [...new Set(vlanMatches)].join(", ");
+
+  return {
+    onuName: parseRunningConfigOnuName(clean),
+    adminState: /\badmin\s+enable\b/i.test(clean)
+      ? "Enabled"
+      : /\badmin\s+disable\b/i.test(clean)
+        ? "Disabled"
+        : "",
+    servicePortId: servicePortMatch?.[1] || "",
+    vport: servicePortMatch?.[2] || "",
+    userVlanMode: userVlanToken,
+    cvlan: isNumericUserVlan ? "" : vlanValue,
+    userVlan: userVlanToken || vlanValue,
+    attachedVlans,
+    uploadProfile: formatProfileSpeed(upstreamMatch?.[1]),
+    downloadProfile: formatProfileSpeed(downstreamMatch?.[1]),
+    encrypt: /\bencrypt\b[^\n]*\benable\b/i.test(clean)
+      ? "Enabled"
+      : /\bencrypt\b[^\n]*\bdisable\b/i.test(clean)
+        ? "Disabled"
+        : "",
+    rawRunningConfig: clean.trim()
+  };
+};
+
 const runLiveOnuDetails = async ({ onuPort, authInfo, type }) => {
   const config = getOltConfig();
 
@@ -500,6 +721,131 @@ const runLiveOnuDetails = async ({ onuPort, authInfo, type }) => {
       fiberCommand: "",
       commandsRun,
       error: error.message
+    };
+  } finally {
+    session.close();
+  }
+};
+
+const runLiveOnuFiberBatch = async (items = []) => {
+  const config = getOltConfig();
+  const limit = Math.max(1, Number(process.env.OLT_ONU_FIBER_BATCH_LIMIT || 25));
+  const targets = items
+    .map((item) => ({
+      key: String(item.key || item.oltPort || "").trim(),
+      onuPort: String(item.oltPort || "").trim(),
+      authInfo: String(item.authInfo || "").trim(),
+      type: String(item.type || item.technology || "").trim().toUpperCase()
+    }))
+    .filter((item) => item.onuPort)
+    .slice(0, limit);
+
+  if (!config.host || !config.username || !config.password) {
+    throw new Error("Missing OLT telnet config. Set OLT_HOST, OLT_USER, and OLT_PASSWORD in backend .env.");
+  }
+
+  if (targets.length === 0) {
+    return {
+      results: [],
+      commandsRun: [],
+      limit
+    };
+  }
+
+  const session = new TelnetSession(config);
+  const commandsRun = [];
+  const results = [];
+
+  try {
+    await session.connect();
+    await session.login({
+      username: config.username,
+      password: config.password,
+      enablePassword: config.enablePassword
+    });
+
+    const setupCommand = String(process.env.OLT_SETUP_COMMAND || "terminal length 0").trim();
+    if (setupCommand) {
+      try {
+        await session.runCommand(setupCommand);
+        commandsRun.push(setupCommand);
+      } catch (_) {
+        commandsRun.push(`${setupCommand} (ignored)`);
+      }
+    }
+
+    for (const target of targets) {
+      const fiberCommand = buildFiberCommand(
+        target.onuPort,
+        getFiberCommandTemplate(config, target.type || target.onuPort)
+      );
+      const lengthTemplate = String(
+        target.type === "GPON"
+          ? process.env.OLT_GPON_LENGTH_COMMAND_TEMPLATE || "show pon onu distance {onu}"
+          : process.env.OLT_EPON_LENGTH_COMMAND_TEMPLATE || ""
+      ).trim();
+      const configTemplate = String(
+        process.env.OLT_ONU_CONFIG_COMMAND_TEMPLATE || "show running-config interface {onu}"
+      ).trim();
+      const lengthCommand = buildLiveCommand({
+        template: lengthTemplate,
+        onuPort: target.onuPort,
+        authInfo: target.authInfo
+      });
+      const configCommand = buildLiveCommand({
+        template: configTemplate,
+        onuPort: target.onuPort,
+        authInfo: target.authInfo
+      });
+
+      let fiber = {
+        fiberRead: "",
+        fiberStatus: "",
+        rawFiberOutput: ""
+      };
+      let fiberLength = "";
+      let configDetails = {
+        onuName: ""
+      };
+      let error = "";
+
+      try {
+        if (fiberCommand) {
+          const fiberOutput = await session.runCommand(fiberCommand);
+          commandsRun.push(fiberCommand);
+          fiber = parseFiberReading(fiberOutput);
+        }
+
+        if (lengthCommand) {
+          const lengthOutput = await session.runCommand(lengthCommand);
+          commandsRun.push(lengthCommand);
+          fiberLength = parseFiberLength(lengthOutput);
+        }
+
+        if (configCommand) {
+          const configOutput = await session.runCommand(configCommand);
+          commandsRun.push(configCommand);
+          configDetails = parseRunningConfigDetails(configOutput);
+        }
+      } catch (err) {
+        error = err.message;
+      }
+
+      results.push({
+        key: target.key || target.onuPort,
+        oltPort: target.onuPort,
+        fiberRead: fiber.fiberRead,
+        fiberStatus: error ? "CHECK FAILED" : fiber.fiberStatus,
+        fiberLength,
+        ...configDetails,
+        error
+      });
+    }
+
+    return {
+      results,
+      commandsRun,
+      limit
     };
   } finally {
     session.close();
@@ -621,6 +967,131 @@ const lookupOltFromDumpsByMac = (macAddress) => {
     macMatch: null,
     onuMatch: null,
     error: "MAC was not found in GPON or EPON dump files."
+  };
+};
+
+const getDumpFileMtime = (dumpDir, fileName) => {
+  try {
+    return fs.statSync(path.join(dumpDir, fileName)).mtime;
+  } catch (_error) {
+    return null;
+  }
+};
+
+const runDumpOltOnuSummary = () => {
+  const dumpDir = getDumpDir();
+  const rows = [];
+
+  if (!fs.existsSync(dumpDir)) {
+    return {
+      generatedAt: new Date(),
+      source: "DUMP_FILES",
+      dumpDir,
+      rows,
+      summary: {
+        total: 0,
+        authorized: 0,
+        pending: 0,
+        online: 0,
+        offline: 0
+      },
+      error: "OLT dump folder was not found."
+    };
+  }
+
+  const files = fs.readdirSync(dumpDir);
+  const macFiles = ["show-mac.txt", "show-epon-mac.txt"].filter((file) =>
+    files.some((existing) => existing.toLowerCase() === file.toLowerCase())
+  );
+  const macRows = macFiles.flatMap((file) => parseMacRows(readDumpFile(path.join(dumpDir, file))));
+  const macByPort = new Map(macRows.map((row) => [String(row.oltPort || "").trim().toUpperCase(), row]));
+  const sourceTimes = macFiles.map((file) => getDumpFileMtime(dumpDir, file)).filter(Boolean);
+
+  files
+    .filter((file) => /^show-gpon-onu-baseinfo-.*\.txt$/i.test(file))
+    .forEach((file) => {
+      const mtime = getDumpFileMtime(dumpDir, file);
+      if (mtime) sourceTimes.push(mtime);
+      parseOnuRows(readDumpFile(path.join(dumpDir, file)), file).forEach((row) => {
+        const portKey = String(row.oltPort || "").trim().toUpperCase();
+        const macMatch = macByPort.get(portKey) || {};
+        rows.push({
+          technology: "GPON",
+          status: getOnuDisplayStatus(row),
+          name: row.name || "",
+          authInfo: row.authInfo || "",
+          macAddress: row.macAddress || macMatch.macAddress || "",
+          oltPort: row.oltPort || "",
+          ponPort: toPonPort(row.oltPort),
+          onuType: row.onuType || "",
+          onuState: row.onuState || "",
+          fiberRead: row.fiberRead || "",
+          fiberStatus: row.fiberStatus || "",
+          vlan: macMatch.vlan || "",
+          sourceCommand: file
+        });
+      });
+    });
+
+  files
+    .filter((file) => /^show-epon-onu-state-.*\.txt$/i.test(file))
+    .forEach((file) => {
+      const mtime = getDumpFileMtime(dumpDir, file);
+      if (mtime) sourceTimes.push(mtime);
+      parseOnuRows(readDumpFile(path.join(dumpDir, file)), "show epon onu state").forEach((row) => {
+        const portKey = String(row.oltPort || "").trim().toUpperCase();
+        const macMatch = macByPort.get(portKey) || {};
+        rows.push({
+          technology: "EPON",
+          status: getOnuDisplayStatus(row),
+          name: row.name || "",
+          authInfo: row.authInfo || "",
+          macAddress: row.macAddress || macMatch.macAddress || "",
+          oltPort: row.oltPort || "",
+          ponPort: toPonPort(row.oltPort),
+          onuType: row.onuType || "",
+          onuState: row.onuState || "",
+          fiberRead: row.fiberRead || "",
+          fiberStatus: row.fiberStatus || "",
+          vlan: macMatch.vlan || "",
+          sourceCommand: file
+        });
+      });
+    });
+
+  files
+    .filter((file) => /^show-(?:gpon|epon)-onu-(?:uncfg|unauth).*\.txt$/i.test(file))
+    .forEach((file) => {
+      const mtime = getDumpFileMtime(dumpDir, file);
+      if (mtime) sourceTimes.push(mtime);
+      const technology = /^show-epon/i.test(file) ? "EPON" : "GPON";
+      rows.push(...parsePendingOnuRows(readDumpFile(path.join(dumpDir, file)), file, technology));
+    });
+
+  rows.sort((a, b) =>
+    String(a.oltPort || a.ponPort || "").localeCompare(String(b.oltPort || b.ponPort || ""), undefined, {
+      numeric: true,
+      sensitivity: "base"
+    })
+  );
+
+  const pendingCount = rows.filter((row) => String(row.status || "").toUpperCase().includes("PENDING")).length;
+  const authorizedCount = rows.length - pendingCount;
+
+  return {
+    generatedAt: sourceTimes.length
+      ? new Date(Math.max(...sourceTimes.map((date) => date.getTime())))
+      : new Date(),
+    source: "DUMP_FILES",
+    dumpDir,
+    rows,
+    summary: {
+      total: rows.length,
+      authorized: authorizedCount,
+      pending: pendingCount,
+      online: rows.filter((row) => row.status === "ONLINE").length,
+      offline: rows.filter((row) => row.status === "OFFLINE").length
+    }
   };
 };
 
@@ -772,10 +1243,195 @@ const runLiveOltLookup = async ({ macAddress, authInfo, technology }) => {
   }
 };
 
+const getOnuDisplayStatus = (row = {}) => {
+  const stateText = [
+    row.status,
+    row.onuState,
+    row.onlineStatus,
+    row.oamStatus,
+    row.rawLine
+  ]
+    .map((value) => String(value || "").trim().toUpperCase())
+    .filter(Boolean)
+    .join(" ");
+
+  if (/PENDING|UNCFG|UNCONFIG|UNAUTH|UNREGISTER|AUTHORIZATION/.test(stateText)) {
+    return "PENDING";
+  }
+
+  if (/LOS|OFFLINE|DOWN|FAIL|DYING|POWER-OFF/.test(stateText)) {
+    return "OFFLINE";
+  }
+
+  if (/ONLINE|READY|COMPLETE|WORKING|OK|O5|O7|UP/.test(stateText)) {
+    return "ONLINE";
+  }
+
+  return stateText || "-";
+};
+
+const runLiveOltOnuSummary = async () => {
+  const config = getOltConfig();
+
+  if (!config.host || !config.username || !config.password) {
+    throw new Error("Missing OLT telnet config. Set OLT_HOST, OLT_USER, and OLT_PASSWORD in backend .env.");
+  }
+
+  const session = new TelnetSession(config);
+  const commandsRun = [];
+
+  try {
+    await session.connect();
+    await session.login({
+      username: config.username,
+      password: config.password,
+      enablePassword: config.enablePassword
+    });
+
+    const setupCommand = String(process.env.OLT_SETUP_COMMAND || "terminal length 0").trim();
+    if (setupCommand) {
+      try {
+        await session.runCommand(setupCommand);
+        commandsRun.push(setupCommand);
+      } catch (_) {
+        commandsRun.push(`${setupCommand} (ignored)`);
+      }
+    }
+
+    const macOutput = await session.runCommand(config.macCommand);
+    commandsRun.push(config.macCommand);
+    const macRows = parseMacRows(macOutput);
+    const macByPort = new Map(macRows.map((row) => [String(row.oltPort || "").trim().toUpperCase(), row]));
+    const authorizedRows = [];
+
+    for (const port of config.baseInfoPorts) {
+      const command = buildBaseInfoCommand(port, config.baseInfoCommandTemplate);
+      const output = await session.runCommand(command);
+      commandsRun.push(command);
+      const technology = String(port || "").toUpperCase().startsWith("EPON") ? "EPON" : "GPON";
+
+      parseOnuRows(output, command).forEach((row) => {
+        const portKey = String(row.oltPort || "").trim().toUpperCase();
+        const macMatch = macByPort.get(portKey) || {};
+        authorizedRows.push({
+          technology,
+          status: getOnuDisplayStatus(row),
+          name: row.name || "",
+          authInfo: row.authInfo || "",
+          macAddress: row.macAddress || macMatch.macAddress || "",
+          oltPort: row.oltPort || "",
+          ponPort: toPonPort(row.oltPort),
+          onuType: row.onuType || "",
+          onuState: row.onuState || "",
+          fiberRead: row.fiberRead || "",
+          fiberStatus: row.fiberStatus || "",
+          vlan: macMatch.vlan || "",
+          sourceCommand: command
+        });
+      });
+    }
+
+    const pendingRows = [];
+    const pendingCommands = [
+      {
+        technology: "",
+        command: String(process.env.OLT_PENDING_COMMAND || "show pon onu uncfg").trim()
+      },
+      {
+        technology: "GPON",
+        command: String(process.env.OLT_GPON_PENDING_COMMAND || "").trim()
+      },
+      {
+        technology: "EPON",
+        command: String(process.env.OLT_EPON_PENDING_COMMAND || "").trim()
+      }
+    ].filter((item, index, list) =>
+      item.command && list.findIndex((candidate) => candidate.command.toLowerCase() === item.command.toLowerCase()) === index
+    );
+
+    for (const item of pendingCommands) {
+      try {
+        const output = await session.runCommand(item.command);
+        commandsRun.push(item.command);
+        pendingRows.push(...parsePendingOnuRows(output, item.command, item.technology));
+      } catch (error) {
+        commandsRun.push(`${item.command} (failed: ${error.message})`);
+      }
+    }
+
+    const rows = [...pendingRows, ...authorizedRows].sort((a, b) =>
+      String(a.oltPort || a.ponPort || "").localeCompare(String(b.oltPort || b.ponPort || ""), undefined, {
+        numeric: true,
+        sensitivity: "base"
+      })
+    );
+
+    return {
+      generatedAt: new Date(),
+      rows,
+      commandsRun,
+      summary: {
+        total: rows.length,
+        authorized: authorizedRows.length,
+        pending: pendingRows.length,
+        online: authorizedRows.filter((row) => row.status === "ONLINE").length,
+        offline: authorizedRows.filter((row) => row.status === "OFFLINE").length
+      }
+    };
+  } finally {
+    session.close();
+  }
+};
+
+const runLiveOltVlans = async () => {
+  const config = getOltConfig();
+
+  if (!config.host || !config.username || !config.password) {
+    throw new Error("Missing OLT telnet config. Set OLT_HOST, OLT_USER, and OLT_PASSWORD in backend .env.");
+  }
+
+  const session = new TelnetSession(config);
+  const commandsRun = [];
+
+  try {
+    await session.connect();
+    await session.login({
+      username: config.username,
+      password: config.password,
+      enablePassword: config.enablePassword
+    });
+
+    const setupCommand = String(process.env.OLT_SETUP_COMMAND || "terminal length 0").trim();
+    if (setupCommand) {
+      try {
+        await session.runCommand(setupCommand);
+        commandsRun.push(setupCommand);
+      } catch (_) {
+        commandsRun.push(`${setupCommand} (ignored)`);
+      }
+    }
+
+    const output = await session.runCommand(config.vlanCommand);
+    commandsRun.push(config.vlanCommand);
+
+    return {
+      generatedAt: new Date(),
+      rows: parseVlanRows(output),
+      commandsRun
+    };
+  } finally {
+    session.close();
+  }
+};
+
 module.exports = {
   lookupOltFromDumpsByMac,
   normalizeMac,
   normalizeSn,
+  runDumpOltOnuSummary,
+  runLiveOnuFiberBatch,
   runLiveOnuDetails,
-  runLiveOltLookup
+  runLiveOltLookup,
+  runLiveOltOnuSummary,
+  runLiveOltVlans
 };

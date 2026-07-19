@@ -1033,6 +1033,16 @@ exports.createRepairRequest = async (req, res) => {
       return res.status(400).json({ error: "Selected user is not a technician." });
     }
 
+    const inactiveTechnician = selectedTechnicians.find(
+      (technician) => String(technician.Status || "ACTIVE").trim().toUpperCase() !== "ACTIVE"
+    );
+
+    if (inactiveTechnician) {
+      return res.status(400).json({
+        error: `${inactiveTechnician.Name || inactiveTechnician.Username || "Technician"} is not active.`
+      });
+    }
+
     const createdBy = {
       name: String(req.user?.name || req.user?.Name || "").trim(),
       username: String(req.user?.username || req.user?.Username || "").trim(),

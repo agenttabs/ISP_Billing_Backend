@@ -20,6 +20,11 @@ const normalizeUserType = (value) => {
   return normalized === "EMPLOYEE" ? "TECHNICIAN" : normalized;
 };
 
+const isActiveUserStatus = (value) => {
+  const status = String(value || "ACTIVE").trim().toUpperCase();
+  return status === "ACTIVE";
+};
+
 const normalizeScheduleDays = (value) => {
   const source = Array.isArray(value)
     ? value
@@ -349,7 +354,7 @@ exports.getTechnicians = async (_req, res) => {
   try {
     const technicians = (await loadCredentials())
       .map(sanitizeCredentialUser)
-      .filter((user) => normalizeUserType(user.Type) === "TECHNICIAN");
+      .filter((user) => normalizeUserType(user.Type) === "TECHNICIAN" && isActiveUserStatus(user.Status));
 
     return res.json(technicians);
   } catch (err) {

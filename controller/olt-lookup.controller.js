@@ -4,10 +4,19 @@ const { getPppActiveRows } = require("../services/mikrotik");
 const {
   normalizeMac,
   normalizeSn,
-  runLiveOltLookup
+  runDumpOltOnuSummary,
+  runLiveOnuFiberBatch,
+  runLiveOltLookup,
+  runLiveOltOnuSummary,
+  runLiveOltVlans
 } = require("../services/olt-telnet.service");
 
 const escapeRegex = (value) => String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const OLT_ONU_STATUS_CACHE_MS = Number(process.env.OLT_ONU_STATUS_CACHE_MS || 60000);
+let oltOnuStatusCache = {
+  expiresAt: 0,
+  data: null
+};
 
 const getMacMatchKey = (value) => {
   const hex = String(value || "").replace(/[^a-f0-9]/gi, "").toUpperCase();
@@ -92,6 +101,79 @@ const findClient = async ({ accountName, macAddress }) => {
   if (filters.length === 0) return null;
 
   return mongoose.connection.db.collection(collections.clients).findOne({ $or: filters });
+};
+
+const enrichOltRowsWithClientNames = async (rows = []) => {
+  if (!Array.isArray(rows) || rows.length === 0) return rows;
+
+  let activeRows = [];
+  try {
+    activeRows = await getPppActiveRows();
+  } catch (_err) {
+    activeRows = [];
+  }
+
+  const activeByMac = new Map();
+  activeRows.forEach((active) => {
+    const mac = getActiveMac(active);
+    const name = String(active?.name || "").trim();
+    if (mac && name) {
+      activeByMac.set(mac, name);
+      const key = getMacMatchKey(mac);
+      if (key) activeByMac.set(key, name);
+    }
+  });
+
+  const clients = await mongoose.connection.db
+    .collection(collections.clients)
+    .find(
+      {},
+      {
+        projection: {
+          ClientName: 1,
+          clientName: 1,
+          AccountName: 1,
+          accountName: 1,
+          MacAddress: 1,
+          macAddress: 1
+        }
+      }
+    )
+    .toArray();
+
+  const clientByAccount = new Map();
+  const clientByMac = new Map();
+  clients.forEach((client) => {
+    const accountName = String(client.AccountName || client.accountName || "").trim();
+    const mac = normalizeMac(client.MacAddress || client.macAddress || "");
+    if (accountName) clientByAccount.set(accountName.toLowerCase(), client);
+    if (mac) {
+      clientByMac.set(mac, client);
+      const key = getMacMatchKey(mac);
+      if (key) clientByMac.set(key, client);
+    }
+  });
+
+  return rows.map((row) => {
+    const mac = normalizeMac(row.macAddress || "");
+    const macKey = getMacMatchKey(mac);
+    const activeAccount = activeByMac.get(mac) || activeByMac.get(macKey) || "";
+    const client =
+      (activeAccount ? clientByAccount.get(activeAccount.toLowerCase()) : null) ||
+      clientByMac.get(mac) ||
+      clientByMac.get(macKey) ||
+      null;
+    const appClientName = String(client?.ClientName || client?.clientName || "").trim();
+    const appAccountName = String(client?.AccountName || client?.accountName || activeAccount || "").trim();
+    const fallbackName = appClientName || appAccountName;
+
+    return {
+      ...row,
+      name: row.name || fallbackName,
+      appClientName,
+      appAccountName
+    };
+  });
 };
 
 exports.lookupOltClient = async (req, res) => {
@@ -190,6 +272,75 @@ exports.lookupOltClient = async (req, res) => {
       },
       appClient: toClientDto(client)
     });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getOltOnuStatus = async (req, res) => {
+  try {
+    const source = String(req.query.source || "dump").trim().toLowerCase();
+
+    if (source === "dump" || source === "file" || source === "files") {
+      const result = runDumpOltOnuSummary();
+      return res.json({
+        ...result,
+        rows: await enrichOltRowsWithClientNames(result.rows),
+        cached: false
+      });
+    }
+
+    const force = String(req.query.force || "").trim() === "1";
+    const now = Date.now();
+
+    if (!force && oltOnuStatusCache.data && oltOnuStatusCache.expiresAt > now) {
+      return res.json({
+        ...oltOnuStatusCache.data,
+        cached: true,
+        cacheExpiresAt: new Date(oltOnuStatusCache.expiresAt)
+      });
+    }
+
+    const result = await runLiveOltOnuSummary();
+    const enrichedRows = await enrichOltRowsWithClientNames(result.rows);
+    const data = {
+      ...result,
+      rows: enrichedRows,
+      cached: false,
+      cacheTtlMs: OLT_ONU_STATUS_CACHE_MS
+    };
+    oltOnuStatusCache = {
+      expiresAt: now + OLT_ONU_STATUS_CACHE_MS,
+      data
+    };
+
+    return res.json({
+      ...data,
+      cacheExpiresAt: new Date(oltOnuStatusCache.expiresAt)
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getOltOnuFiberDetails = async (req, res) => {
+  try {
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (items.length === 0) {
+      return res.status(400).json({ error: "No ONU selected." });
+    }
+
+    const result = await runLiveOnuFiberBatch(items);
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getOltVlans = async (_req, res) => {
+  try {
+    const result = await runLiveOltVlans();
+    return res.json(result);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }

@@ -12,4 +12,25 @@ router.get(
   controller.lookupOltClient
 );
 
+router.get(
+  "/olt-onu-status",
+  protect,
+  authorize("ADMIN", "CASHIER"),
+  controller.getOltOnuStatus
+);
+
+router.get(
+  "/olt-vlans",
+  protect,
+  authorize("ADMIN", "CASHIER"),
+  controller.getOltVlans
+);
+
+router.post(
+  "/olt-onu-fiber-details",
+  protect,
+  authorize("ADMIN", "CASHIER"),
+  controller.getOltOnuFiberDetails
+);
+
 module.exports = router;

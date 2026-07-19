@@ -281,15 +281,16 @@ const buildBillingPdfBuffer = (client, history = [], companyName = DEFAULT_COMPA
     2
   );
   doc.text(addressLines, 18, 59);
-  doc.text(`Contact: ${client?.ContactNumber || "N/A"}`, 18, 70);
+  const billedToBottomY = 59 + addressLines.length * 5 + 6;
+  doc.text(`Contact: ${client?.ContactNumber || "N/A"}`, 18, billedToBottomY);
 
   doc.text(`Account Number: ${client?.AccountNumber || "-"}`, 112, 53);
   doc.text(`Plan: ${formatCurrency(client?.AmountDue || 0)}`, 112, 59);
   doc.text(`Due Date: ${formatDate(client?.DueDate)}`, 112, 65);
+  const summaryStartY = Math.max(84, billedToBottomY + 14);
 
   autoTable(doc, {
-    startY: 84,
-    head: [["Summary", "Value"]],
+    startY: summaryStartY,
     body: [
       ["Monthly Due", formatCurrency(monthlyDue)],
       ["Previous Balance", formatCurrency(previousBalance)],
@@ -298,7 +299,6 @@ const buildBillingPdfBuffer = (client, history = [], companyName = DEFAULT_COMPA
     ],
     theme: "grid",
     styles: { fontSize: 10, cellPadding: 4, textColor: [15, 23, 42] },
-    headStyles: { fillColor: [239, 246, 255], textColor: [15, 23, 42], fontStyle: "bold" },
     columnStyles: { 0: { cellWidth: 70 }, 1: { cellWidth: 102 } }
   });
 
