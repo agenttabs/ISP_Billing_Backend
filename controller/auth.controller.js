@@ -531,3 +531,94 @@ exports.updateUser = async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 };
+
+exports.deleteUser = async (req, res) => {
+  try {
+    const userId = String(req.params.id || "").trim();
+    const adminPassword = String(req.body.adminPassword || "");
+    const loggedInUserId = String(req.user?.id || req.user?._id || "").trim();
+    const loggedInUsername = String(req.user?.username || "").trim().toLowerCase();
+    const credentials = await loadCredentials();
+    const collection = getCredentialCollection();
+    const targetUser = credentials.find(
+      (item) => String(item.ID || "").trim() === userId
+    );
+
+    if (!targetUser) {
+      return res.status(404).json({ error: "User not found." });
+    }
+
+    const adminUser = credentials.find((item) => {
+      const itemId = String(item.ID || "").trim();
+      const itemUsername = String(item.Username || "").trim().toLowerCase();
+      return (
+        (loggedInUserId && itemId === loggedInUserId) ||
+        (loggedInUsername && itemUsername === loggedInUsername)
+      );
+    });
+
+    if (!adminUser || normalizeUserType(adminUser.Type) !== "ADMIN") {
+      return res.status(403).json({ error: "Only admin can delete users." });
+    }
+
+    if (!adminPassword) {
+      return res.status(400).json({ error: "Admin password is required." });
+    }
+
+    if (String(adminUser.Password || "") !== adminPassword) {
+      await writeAuditLog({
+        req,
+        module: "USER",
+        action: "DELETE",
+        targetType: "USER",
+        targetId: targetUser.ID,
+        accountName: targetUser.Username,
+        status: "FAILED",
+        summary: "User delete failed: invalid admin password."
+      });
+
+      return res.status(400).json({ error: "Admin password is incorrect." });
+    }
+
+    if (String(targetUser.ID || "").trim() === String(adminUser.ID || "").trim()) {
+      return res.status(400).json({ error: "You cannot delete your own logged-in admin account." });
+    }
+
+    if (normalizeUserType(targetUser.Type) === "ADMIN") {
+      const activeAdmins = credentials.filter(
+        (item) =>
+          normalizeUserType(item.Type) === "ADMIN" &&
+          String(item.Status || "ACTIVE").trim().toUpperCase() !== "DEACTIVE"
+      );
+
+      if (activeAdmins.length <= 1) {
+        return res.status(400).json({ error: "Cannot delete the last active admin account." });
+      }
+    }
+
+    const result = await collection.deleteOne({ ID: userId });
+
+    if (!result.deletedCount) {
+      return res.status(404).json({ error: "User not found." });
+    }
+
+    await writeAuditLog({
+      req,
+      module: "USER",
+      action: "DELETE",
+      targetType: "USER",
+      targetId: targetUser.ID,
+      accountName: targetUser.Username,
+      status: "SUCCESS",
+      summary: "User deleted.",
+      values: sanitizeCredentialUser(targetUser)
+    });
+
+    return res.json({
+      message: "User deleted successfully.",
+      deletedUser: sanitizeCredentialUser(targetUser)
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};

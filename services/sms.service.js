@@ -2,8 +2,8 @@ const mongoose = require("mongoose");
 const collections = require("../config/collections");
 const { DEFAULT_COMPANY_NAME, getCompanyName } = require("./system-settings.service");
 
-const DEFAULT_ZITA_SMS_URL =
-  process.env.ZITA_SMS_URL || "https://www.zitasms.com/api/send/sms";
+const ZITA_SMS_V1_URL = "https://my.zitasms.com/api/v1/sms-send.php";
+const LEGACY_ZITA_SMS_URL = /^https?:\/\/(?:www\.)?zitasms\.com\/api\/send\/sms\/?$/i;
 
 const getSmsGatewayConfig = async () => {
   const db = mongoose.connection.db;
@@ -32,7 +32,6 @@ const getSmsGatewayConfig = async () => {
       ServiceName: item.ServiceName ?? item.serviceName ?? "",
       Status: item.Status ?? item.status ?? "",
       ApiUrl: item.ApiUrl ?? item.apiUrl ?? item.URL ?? item.url ?? "",
-      Secret: item.Secret ?? item.secret ?? "",
       Mode: item.Mode ?? item.mode ?? "",
       Device: item.Device ?? item.device ?? item.Sim ?? item.sim ?? ""
       }))
@@ -127,7 +126,18 @@ const isGatewaySuccess = ({ response, parsedResponse, rawResponse }) => {
   }
 
   if (parsedResponse && typeof parsedResponse === "object") {
+    if ([
+      parsedResponse.ok,
+      parsedResponse.success,
+      parsedResponse.sent,
+      parsedResponse.result,
+      parsedResponse.status
+    ].includes(false)) {
+      return false;
+    }
+
     const successFlags = [
+      parsedResponse.ok,
       parsedResponse.success,
       parsedResponse.status,
       parsedResponse.sent,
@@ -186,8 +196,13 @@ const isGatewaySuccess = ({ response, parsedResponse, rawResponse }) => {
 };
 
 const buildGatewayConfig = (gateway) => {
-  const gatewayUrl =
-    gateway?.ApiUrl || gateway?.apiUrl || gateway?.URL || gateway?.url || DEFAULT_ZITA_SMS_URL;
+  const configuredUrl = String(
+    gateway?.ApiUrl || gateway?.apiUrl || gateway?.URL || gateway?.url || process.env.ZITA_SMS_URL || ""
+  ).trim();
+  const gatewayUrl = !configuredUrl || LEGACY_ZITA_SMS_URL.test(configuredUrl)
+    ? ZITA_SMS_V1_URL
+    : configuredUrl;
+  const usesZitaV1 = /^https:\/\/my\.zitasms\.com\/api\/v1\/sms-send\.php(?:[?#]|$)/i.test(gatewayUrl);
   const gatewaySecret = gateway?.Secret || gateway?.secret || "";
   const gatewayMode = String(gateway?.Mode || gateway?.mode || "devices").trim() || "devices";
   const gatewayDevice = String(
@@ -197,6 +212,7 @@ const buildGatewayConfig = (gateway) => {
 
   return {
     gatewayUrl,
+    usesZitaV1,
     gatewaySecret,
     gatewayMode,
     gatewayDevice,
@@ -223,7 +239,7 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
   }
 
   const gateway = gatewayOverride || (await getSmsGatewayConfig());
-  const { gatewayUrl, gatewaySecret, gatewayMode, gatewayDevice, gatewaySim } =
+  const { gatewayUrl, usesZitaV1, gatewaySecret, gatewayMode, gatewayDevice, gatewaySim } =
     buildGatewayConfig(gateway);
 
   if (!gatewaySecret) {
@@ -240,18 +256,43 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
     };
   }
 
-  const form = new FormData();
-  form.append("secret", gatewaySecret);
-  form.append("mode", gatewayMode);
-  form.append("phone", normalizedRecipient);
-  form.append("message", normalizedMessage);
-  form.append("device", gatewayDevice);
-  form.append("sim", gatewaySim);
+  const options = { method: "POST" };
 
-  const response = await fetch(gatewayUrl, {
-    method: "POST",
-    body: form
-  });
+  if (usesZitaV1) {
+    const deviceId = Number(gateway.Device || gateway.device);
+    if (!Number.isSafeInteger(deviceId) || deviceId <= 0) {
+      return { sent: false, reason: "Enter the numeric ZitaSMS Device ID in SMS Gateway settings." };
+    }
+
+    const sim = gatewaySim.toLowerCase().replace(/^([12])$/, "sim$1");
+    if (sim !== "sim1" && sim !== "sim2") {
+      return { sent: false, reason: "Choose sim1 or sim2 in SMS Gateway settings." };
+    }
+
+    options.headers = {
+      Authorization: `Bearer ${gatewaySecret}`,
+      "Content-Type": "application/json"
+    };
+    options.body = JSON.stringify({
+      device_id: deviceId,
+      number: normalizedRecipient.replace(/^63(9\d{9})$/, "0$1"),
+      message: normalizedMessage,
+      sim
+    });
+    options.redirect = "error";
+    options.signal = AbortSignal.timeout(30_000);
+  } else {
+    const form = new FormData();
+    form.append("secret", gatewaySecret);
+    form.append("mode", gatewayMode);
+    form.append("phone", normalizedRecipient);
+    form.append("message", normalizedMessage);
+    form.append("device", gatewayDevice);
+    form.append("sim", gatewaySim);
+    options.body = form;
+  }
+
+  const response = await fetch(gatewayUrl, options);
 
   const responseText = await response.text();
   const { raw: rawResponse, parsed: parsedResponse } = parseGatewayResponse(responseText);

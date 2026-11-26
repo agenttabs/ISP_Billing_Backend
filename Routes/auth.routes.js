@@ -9,7 +9,8 @@ const {
   signup,
   me,
   updateUser,
-  changeMyPassword
+  changeMyPassword,
+  deleteUser
 } = require("../controller/auth.controller");
 const { authorize, protect } = require("../middleware/auth.middleware");
 
@@ -23,5 +24,6 @@ router.get("/users", protect, authorize("ADMIN"), getUsers);
 router.get("/technicians", protect, authorize("ADMIN", "CASHIER"), getTechnicians);
 router.post("/users", protect, authorize("ADMIN"), createUser);
 router.put("/users/:id", protect, authorize("ADMIN"), updateUser);
+router.delete("/users/:id", protect, authorize("ADMIN"), deleteUser);
 
 module.exports = router;

@@ -137,4 +137,11 @@ router.delete(
   controller.deleteTransactionHistory
 );
 
+router.put(
+  "/transactions/:id/delete-adjust-due-date",
+  protect,
+  authorize("ADMIN"),
+  controller.deleteTransactionHistoryAndAdjustDueDate
+);
+
 module.exports = router;

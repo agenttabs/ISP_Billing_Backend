@@ -4,8 +4,14 @@ const path = require("path");
 const { ObjectId } = mongoose.Types;
 const collections = require("../config/collections");
 const { writeAuditLog } = require("../services/audit-log.service");
-const { getMikrotikCheckerSnapshot } = require("../services/mikrotik");
+const {
+  addDisconnectScheduler,
+  addIpoeDisconnectScheduler,
+  getMikrotikCheckerSnapshot,
+  removeScheduler
+} = require("../services/mikrotik");
 const { getDisconnectAfterDueDays } = require("../services/system-settings.service");
+const { emitClientsChanged } = require("../services/realtime.service");
 
 const isDisconnectedClient = (client) => {
   const planValue = String(
@@ -41,6 +47,36 @@ const getExpenseTransactionDateValue = (row) =>
 
 const parseMoneyValue = (value) =>
   Number(String(value || 0).replace(/,/g, "")) || 0;
+
+const isDisconnectedPlanValue = (...values) =>
+  values.some((value) =>
+    String(value || "").toUpperCase().includes("DISCONNECTION") ||
+    String(value || "").toUpperCase().includes("DISCONNECTED") ||
+    String(value || "").toUpperCase() === "DC-PUTOL"
+  );
+
+const parseDateOnlyUtc = (value) => {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+};
+
+const getPastDueSchedulerOverride = (dueDateValue, graceDays, enabled) => {
+  if (!enabled) return null;
+
+  const dueDate = parseDateOnlyUtc(dueDateValue);
+  if (!dueDate) return null;
+
+  const normalTriggerDate = addDaysUtc(dueDate, graceDays);
+  const now = new Date();
+  if (normalTriggerDate.getTime() > now.getTime()) return null;
+
+  return {
+    normalTriggerDate,
+    overrideDate: new Date(now.getTime() + 60 * 60 * 1000)
+  };
+};
 
 const UPLOAD_ROOT = process.env.UPLOAD_ROOT || path.join(__dirname, "..", "..", "isp_billing_uploads");
 const RECEIPT_UPLOAD_DIR = path.join(UPLOAD_ROOT, "receipts");
@@ -258,6 +294,7 @@ const getTechnicianCashAdvancePayroll = ({
   if (!relevantExpenses.length) {
     return {
       cashAdvances: [],
+      previousCashAdvanceCarryOver: 0,
       periodCashAdvanceTotal: 0,
       cashAdvanceTotal: 0,
       cashAdvanceCarryOver: 0
@@ -281,6 +318,7 @@ const getTechnicianCashAdvancePayroll = ({
   );
   let outstandingAdvance = 0;
   let selectedCashAdvances = [];
+  let selectedPreviousCarryOver = 0;
   let selectedPeriodCashAdvanceTotal = 0;
   let selectedDeduction = 0;
   let selectedCarryOver = 0;
@@ -293,6 +331,7 @@ const getTechnicianCashAdvancePayroll = ({
     });
     const periodTotal = sumCashAdvanceAmounts(periodExpenses);
 
+    const previousCarryOver = outstandingAdvance;
     outstandingAdvance += periodTotal;
 
     const isSelectedCutoff =
@@ -303,6 +342,7 @@ const getTechnicianCashAdvancePayroll = ({
 
     if (isSelectedCutoff) {
       selectedCashAdvances = periodExpenses.map(mapCashAdvanceExpense);
+      selectedPreviousCarryOver = previousCarryOver;
       selectedPeriodCashAdvanceTotal = periodTotal;
       selectedDeduction = deduction;
       selectedCarryOver = Math.max(0, outstandingAdvance - deduction);
@@ -313,6 +353,7 @@ const getTechnicianCashAdvancePayroll = ({
 
   return {
     cashAdvances: selectedCashAdvances,
+    previousCashAdvanceCarryOver: selectedPreviousCarryOver,
     periodCashAdvanceTotal: selectedPeriodCashAdvanceTotal,
     cashAdvanceTotal: selectedDeduction,
     cashAdvanceCarryOver: selectedCarryOver
@@ -2761,6 +2802,7 @@ exports.getTechnicianPayrollReport = async (req, res) => {
             })
           : {
               cashAdvances: [],
+              previousCashAdvanceCarryOver: 0,
               periodCashAdvanceTotal: 0,
               cashAdvanceTotal: 0,
               cashAdvanceCarryOver: 0
@@ -2780,6 +2822,7 @@ exports.getTechnicianPayrollReport = async (req, res) => {
           previousCutoffDate: previousCutoff,
           isIncluded,
           grossSalary,
+          previousCashAdvanceCarryOver: cashAdvancePayroll.previousCashAdvanceCarryOver,
           periodCashAdvanceTotal: cashAdvancePayroll.periodCashAdvanceTotal,
           cashAdvanceTotal: cashAdvancePayroll.cashAdvanceTotal,
           cashAdvanceCarryOver: cashAdvancePayroll.cashAdvanceCarryOver,
@@ -2897,6 +2940,203 @@ exports.deleteTransactionHistory = async (req, res) => {
         requestedSource,
         deletedEarningsCount,
         references: referenceCandidates
+      },
+      values: historyRow
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.deleteTransactionHistoryAndAdjustDueDate = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const requestedSource = String(req.query.source || req.body?.source || collections.print)
+      .trim()
+      .toLowerCase();
+    const clientId = String(req.body?.clientId || "").trim();
+    const dueDate = req.body?.DueDate;
+    const subscriptionCover = req.body?.SubscriptionCover;
+    const schedulePastDueOneHour = Boolean(req.body?.SchedulePastDueOneHour);
+    const actor = getRequestActor(req);
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({ error: "Invalid history record id." });
+    }
+
+    if (!ObjectId.isValid(clientId)) {
+      return res.status(400).json({ error: "Invalid client id." });
+    }
+
+    if (!dueDate) {
+      return res.status(400).json({ error: "DueDate is required." });
+    }
+
+    const historyCollection = mongoose.connection.db.collection(collections.print);
+    const clientsCollection = mongoose.connection.db.collection(collections.clients);
+    const historyRow = await historyCollection.findOne({ _id: new ObjectId(id) });
+
+    if (!historyRow) {
+      return res.status(404).json({ error: "History record not found." });
+    }
+
+    const clientObjectId = new ObjectId(clientId);
+    const existingClient = await clientsCollection.findOne({ _id: clientObjectId });
+
+    if (!existingClient) {
+      return res.status(404).json({ error: "Client not found." });
+    }
+
+    const historyAccountName = String(historyRow.AccountName || "").trim();
+    const clientAccountName = String(existingClient.AccountName || "").trim();
+
+    if (
+      historyAccountName &&
+      clientAccountName &&
+      historyAccountName.toLowerCase() !== clientAccountName.toLowerCase()
+    ) {
+      return res.status(409).json({
+        error: "Delete blocked because the payment history account does not match the selected client."
+      });
+    }
+
+    const referenceCandidates = [
+      String(historyRow.PaymentReceipt || "").trim(),
+      String(historyRow.Invoice || "").trim(),
+      String(historyRow.TransactionCode || "").trim()
+    ].filter(Boolean);
+
+    const result = await historyCollection.deleteOne({ _id: new ObjectId(id) });
+
+    if (!result.deletedCount) {
+      return res.status(404).json({ error: "History record not found." });
+    }
+
+    let deletedEarningsCount = 0;
+
+    if (referenceCandidates.length > 0) {
+      const earningsFilter = {
+        $or: [
+          { Invoice: { $in: referenceCandidates } },
+          { PaymentReceipt: { $in: referenceCandidates } },
+          { TransactionCode: { $in: referenceCandidates } }
+        ]
+      };
+
+      if (clientAccountName || historyAccountName) {
+        earningsFilter.AccountName = clientAccountName || historyAccountName;
+      }
+
+      const earningsDeleteResult = await mongoose.connection.db
+        .collection(collections.earnings)
+        .deleteMany(earningsFilter);
+
+      deletedEarningsCount = earningsDeleteResult.deletedCount || 0;
+    }
+
+    const dueDateObject = new Date(dueDate);
+    const nextSubscriptionCover =
+      subscriptionCover || (Number.isNaN(dueDateObject.getTime()) ? "" : String(dueDateObject.getDate()));
+
+    await clientsCollection.updateOne(
+      { _id: clientObjectId },
+      {
+        $set: {
+          DueDate: dueDate,
+          SubscriptionCover: nextSubscriptionCover,
+          UpdatedBy: actor.display || "",
+          UpdatedById: actor.id || "",
+          LastUpdatedBy: actor.display || "",
+          updatedAt: new Date()
+        }
+      }
+    );
+
+    const authMode = String(existingClient.AuthenticationMode || "").trim().toUpperCase();
+    const isDisconnectedPlan = isDisconnectedPlanValue(
+      existingClient.Profile,
+      existingClient.NetPlan,
+      existingClient.Status
+    );
+    const amountDue = parseMoneyValue(existingClient.AmountDue);
+    const serverLocation = existingClient.ServerLocation;
+    const disconnectAfterDueDays = await getDisconnectAfterDueDays();
+    const schedulerOverride = getPastDueSchedulerOverride(
+      dueDate,
+      disconnectAfterDueDays,
+      schedulePastDueOneHour
+    );
+    const schedulerResult = {
+      removed: false,
+      created: false,
+      type: authMode || "",
+      triggerDateOverride: schedulerOverride?.overrideDate || null
+    };
+
+    await removeScheduler({
+      username: clientAccountName,
+      location: serverLocation
+    });
+    schedulerResult.removed = true;
+
+    if (amountDue > 0 && !isDisconnectedPlan) {
+      if (authMode === "IPOE") {
+        const macAddress = String(
+          existingClient.MacAddress || existingClient.macAddress || ""
+        )
+          .trim()
+          .toUpperCase();
+
+        if (macAddress) {
+          await addIpoeDisconnectScheduler({
+            username: clientAccountName,
+            dueDate,
+            macAddress,
+            location: serverLocation,
+            triggerDateOverride: schedulerOverride?.overrideDate
+          });
+          schedulerResult.created = true;
+        }
+      } else if (authMode === "PPPOE") {
+        await addDisconnectScheduler({
+          username: clientAccountName,
+          dueDate,
+          location: serverLocation,
+          triggerDateOverride: schedulerOverride?.overrideDate
+        });
+        schedulerResult.created = true;
+      }
+    }
+
+    emitClientsChanged({
+      action: "delete-payment-adjust-due-date",
+      clientId,
+      accountName: clientAccountName
+    });
+
+    res.json({
+      success: true,
+      deletedEarningsCount,
+      scheduler: schedulerResult
+    });
+
+    await writeAuditLog({
+      req,
+      module: "TRANSACTION",
+      action: "DELETE_AND_ADJUST_DUE_DATE",
+      targetType: "PRINT",
+      targetId: id,
+      accountName: clientAccountName || historyAccountName,
+      status: "SUCCESS",
+      summary: "Payment history deleted, due date updated, and scheduler refreshed.",
+      details: {
+        requestedSource,
+        deletedEarningsCount,
+        references: referenceCandidates,
+        previousDueDate: existingClient.DueDate || "",
+        nextDueDate: dueDate,
+        subscriptionCover: nextSubscriptionCover,
+        scheduler: schedulerResult
       },
       values: historyRow
     });

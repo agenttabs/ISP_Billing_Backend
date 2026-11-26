@@ -56,48 +56,33 @@ const getActor = (req) => ({
   id: String(req?.user?.id || req?.user?._id || "").trim(),
   username: String(req?.user?.username || req?.user?.Username || "").trim(),
   name: String(req?.user?.name || req?.user?.Name || "").trim(),
-  type: String(req?.user?.type || req?.user?.Type || "").trim().toUpperCase()
+  type: String(req?.user?.type || req?.user?.role || req?.user?.Type || "").trim().toUpperCase()
 });
 
 const getActorDisplay = (actor) =>
   actor.name || actor.username || actor.id || "admin";
 
-const buildCashierExpenseFilter = (req) => {
-  const actor = getActor(req);
-
-  if (actor.type !== "CASHIER") {
+const buildExpenseAccessFilter = (actor) => {
+  if (actor.type === "ADMIN") {
     return {};
   }
 
-  const ownerValues = [actor.id, actor.username, actor.name].filter(Boolean);
-  if (!ownerValues.length) {
-    return { _id: null };
+  if (!actor.id) {
+    return { _id: { $in: [] } };
   }
+
+  const numericId = Number(actor.id);
+  const ownerIds = Number.isSafeInteger(numericId) && String(numericId) === actor.id
+    ? [actor.id, numericId]
+    : [actor.id];
 
   return {
     $or: [
-      { InChargeId: { $in: ownerValues } },
-      { InCharge: { $in: ownerValues } },
-      { CreatedById: { $in: ownerValues } },
-      { CreatedBy: { $in: ownerValues } }
+      { CreatedById: { $in: ownerIds } },
+      { InChargeId: { $in: ownerIds } }
     ],
-    LogDate: getTodayLogDate()
+    ...(actor.type === "CASHIER" && { LogDate: getTodayLogDate() })
   };
-};
-
-const canCashierAccessExpense = (existing, actor) => {
-  const ownerValues = [actor.id, actor.username, actor.name].filter(Boolean);
-  const existingOwnerValues = [
-    existing.InChargeId,
-    existing.InCharge,
-    existing.CreatedById,
-    existing.CreatedBy
-  ].map((value) => String(value || "").trim());
-
-  return (
-    existingOwnerValues.some((value) => ownerValues.includes(value)) &&
-    String(existing.LogDate || "").trim() === getTodayLogDate()
-  );
 };
 
 const buildExpensePayload = (body, req) => {
@@ -133,13 +118,43 @@ const validateExpensePayload = (payload) => {
 
 exports.getExpenses = async (req, res) => {
   try {
-    const rows = await mongoose.connection.db
-      .collection(collections.expense)
-      .find(buildCashierExpenseFilter(req))
-      .sort({ createdAt: -1, LogDate: -1 })
+    const filter = buildExpenseAccessFilter(getActor(req));
+    const collection = mongoose.connection.db.collection(collections.expense);
+    if (req.query.page === undefined) {
+      const rows = await collection.find(filter).sort({ createdAt: -1, LogDate: -1 }).toArray();
+      return res.json(rows);
+    }
+
+    const page = Number(req.query.page);
+    const pageSize = 50;
+    const offset = page * pageSize;
+    const search = String(req.query.search || "").trim();
+    if (!Number.isSafeInteger(page) || page < 0 || !Number.isSafeInteger(offset) || search.length > 200) {
+      return res.status(400).json({ error: "Invalid expense page or search." });
+    }
+
+    if (search) {
+      const fields = ["Name", "Type", "Invoice", "LogDate", "CreatedBy", "InCharge", "Amount", "TechnicianName"];
+      const searchValues = fields.map((field) => ({
+        $convert: { input: "$" + field, to: "string", onError: "", onNull: "" }
+      }));
+      filter.$expr = {
+        $regexMatch: {
+          input: { $concat: searchValues.flatMap((value, index) => index ? [" ", value] : [value]) },
+          regex: search.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&"),
+          options: "i"
+        }
+      };
+    }
+
+    const rows = await collection.find(filter)
+      .sort({ createdAt: -1, LogDate: -1, _id: -1 })
+      .skip(offset)
+      .limit(pageSize + 1)
+      .maxTimeMS(15_000)
       .toArray();
 
-    res.json(rows);
+    return res.json({ rows: rows.slice(0, pageSize), hasNextPage: rows.length > pageSize });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -192,21 +207,13 @@ exports.updateExpense = async (req, res) => {
       return res.status(400).json({ error: "Invalid expense id." });
     }
 
-    const existing = await mongoose.connection.db
-      .collection(collections.expense)
-      .findOne({ _id: new ObjectId(id) });
-
+    const collection = mongoose.connection.db.collection(collections.expense);
+    const filter = {
+      $and: [{ _id: new ObjectId(id) }, buildExpenseAccessFilter(getActor(req))]
+    };
+    const existing = await collection.findOne(filter);
     if (!existing) {
       return res.status(404).json({ error: "Expense not found." });
-    }
-
-    const actor = getActor(req);
-    if (actor.type === "CASHIER") {
-      if (!canCashierAccessExpense(existing, actor)) {
-        return res.status(403).json({
-          error: "Cashier can only update today's own expenses."
-        });
-      }
     }
 
     const payload = {
@@ -219,18 +226,16 @@ exports.updateExpense = async (req, res) => {
       return res.status(400).json({ error: validationError });
     }
 
-    await mongoose.connection.db
-      .collection(collections.expense)
-      .updateOne(
-        { _id: new ObjectId(id) },
-        {
-          $set: payload,
-          $unset: {
-            InCharge: "",
-            InChargeId: ""
-          }
-        }
-      );
+    const result = await collection.updateOne(filter, {
+      $set: payload,
+      $unset: {
+        InCharge: "",
+        InChargeId: ""
+      }
+    });
+    if (!result.matchedCount) {
+      return res.status(404).json({ error: "Expense not found." });
+    }
 
     res.json({
       _id: id,
