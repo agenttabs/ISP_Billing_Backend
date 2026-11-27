@@ -1,7 +1,7 @@
 const mongoose = require("mongoose");
 const collections = require("../config/collections");
 const { writeAuditLog } = require("../services/audit-log.service");
-const { sendDirectSmsWithGateway } = require("../services/sms.service");
+const { normalizeSmsGatewayUrl, sendDirectSmsWithGateway } = require("../services/sms.service");
 
 const getSmsGatewayCollection = () => {
   const db = mongoose.connection.db;
@@ -22,7 +22,7 @@ const sanitizeGateway = (row) => ({
   _id: row._id,
   ServiceName: String(row.ServiceName || row.serviceName || "").trim(),
   Status: String(row.Status || row.status || "").trim(),
-  ApiUrl: String(row.ApiUrl || row.apiUrl || row.URL || row.url || "").trim(),
+  ApiUrl: normalizeSmsGatewayUrl(row.ApiUrl || row.apiUrl || row.URL || row.url),
   Secret: String(row.Secret || row.secret || "").trim(),
   Mode: String(row.Mode || row.mode || "").trim(),
   Device: String(row.Device || row.device || "").trim(),
@@ -48,7 +48,7 @@ exports.createSmsGateway = async (req, res) => {
     const { collection, collectionName } = getSmsGatewayCollection();
     const ServiceName = String(req.body.ServiceName || "").trim();
     const Status = String(req.body.Status || "").trim().toUpperCase() || "NO";
-    const ApiUrl = String(req.body.ApiUrl || req.body.URL || "").trim();
+    const ApiUrl = normalizeSmsGatewayUrl(req.body.ApiUrl || req.body.URL);
     const Secret = String(req.body.Secret || "").trim();
     const Mode = String(req.body.Mode || "").trim() || "devices";
     const Device = String(req.body.Device || req.body.Sim || "").trim();
@@ -115,7 +115,7 @@ exports.updateSmsGateway = async (req, res) => {
 
     const ServiceName = String(req.body.ServiceName || "").trim();
     const Status = String(req.body.Status || "").trim().toUpperCase() || "NO";
-    const ApiUrl = String(req.body.ApiUrl || req.body.URL || "").trim();
+    const ApiUrl = normalizeSmsGatewayUrl(req.body.ApiUrl || req.body.URL);
     const Secret = String(req.body.Secret || "").trim();
     const Mode = String(req.body.Mode || "").trim() || "devices";
     const Device = String(req.body.Device || req.body.Sim || "").trim();
@@ -220,7 +220,7 @@ exports.testSmsGateway = async (req, res) => {
   try {
     const ServiceName = String(req.body.ServiceName || "").trim() || "ZITASMS";
     const Status = String(req.body.Status || "").trim().toUpperCase() || "YES";
-    const ApiUrl = String(req.body.ApiUrl || req.body.URL || "").trim();
+    const ApiUrl = normalizeSmsGatewayUrl(req.body.ApiUrl || req.body.URL);
     const Secret = String(req.body.Secret || "").trim();
     const Mode = String(req.body.Mode || "").trim() || "devices";
     const Device = String(req.body.Device || req.body.Sim || "").trim();

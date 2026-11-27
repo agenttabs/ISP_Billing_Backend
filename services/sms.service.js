@@ -2,8 +2,15 @@ const mongoose = require("mongoose");
 const collections = require("../config/collections");
 const { DEFAULT_COMPANY_NAME, getCompanyName } = require("./system-settings.service");
 
-const ZITA_SMS_V1_URL = "https://my.zitasms.com/api/v1/sms-send.php";
+const ZITA_SMS_GET_URL = "https://my.zitasms.com/api/v1/sms-send-get.php";
 const LEGACY_ZITA_SMS_URL = /^https?:\/\/(?:www\.)?zitasms\.com\/api\/send\/sms\/?$/i;
+
+const ZITA_SMS_V1_ENDPOINT = /^https:\/\/my\.zitasms\.com\/api\/v1\/sms-send(?:-get)?\.php(?:[?#]|$)/i;
+
+const normalizeSmsGatewayUrl = (value) => {
+  const url = String(value || "").trim();
+  return LEGACY_ZITA_SMS_URL.test(url) || ZITA_SMS_V1_ENDPOINT.test(url) ? ZITA_SMS_GET_URL : url;
+};
 
 const getSmsGatewayConfig = async () => {
   const db = mongoose.connection.db;
@@ -31,7 +38,6 @@ const getSmsGatewayConfig = async () => {
       rows: collectionRows.map((item) => ({
       ServiceName: item.ServiceName ?? item.serviceName ?? "",
       Status: item.Status ?? item.status ?? "",
-      ApiUrl: item.ApiUrl ?? item.apiUrl ?? item.URL ?? item.url ?? "",
       Mode: item.Mode ?? item.mode ?? "",
       Device: item.Device ?? item.device ?? item.Sim ?? item.sim ?? ""
       }))
@@ -196,13 +202,10 @@ const isGatewaySuccess = ({ response, parsedResponse, rawResponse }) => {
 };
 
 const buildGatewayConfig = (gateway) => {
-  const configuredUrl = String(
-    gateway?.ApiUrl || gateway?.apiUrl || gateway?.URL || gateway?.url || process.env.ZITA_SMS_URL || ""
-  ).trim();
-  const gatewayUrl = !configuredUrl || LEGACY_ZITA_SMS_URL.test(configuredUrl)
-    ? ZITA_SMS_V1_URL
-    : configuredUrl;
-  const usesZitaV1 = /^https:\/\/my\.zitasms\.com\/api\/v1\/sms-send\.php(?:[?#]|$)/i.test(gatewayUrl);
+  const gatewayUrl = normalizeSmsGatewayUrl(
+    gateway?.ApiUrl || gateway?.apiUrl || gateway?.URL || gateway?.url || process.env.ZITA_SMS_URL
+  ) || ZITA_SMS_GET_URL;
+  const usesZitaGet = gatewayUrl === ZITA_SMS_GET_URL;
   const gatewaySecret = gateway?.Secret || gateway?.secret || "";
   const gatewayMode = String(gateway?.Mode || gateway?.mode || "devices").trim() || "devices";
   const gatewayDevice = String(
@@ -212,7 +215,7 @@ const buildGatewayConfig = (gateway) => {
 
   return {
     gatewayUrl,
-    usesZitaV1,
+    usesZitaGet,
     gatewaySecret,
     gatewayMode,
     gatewayDevice,
@@ -239,7 +242,7 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
   }
 
   const gateway = gatewayOverride || (await getSmsGatewayConfig());
-  const { gatewayUrl, usesZitaV1, gatewaySecret, gatewayMode, gatewayDevice, gatewaySim } =
+  const { gatewayUrl, usesZitaGet, gatewaySecret, gatewayMode, gatewayDevice, gatewaySim } =
     buildGatewayConfig(gateway);
 
   if (!gatewaySecret) {
@@ -256,9 +259,10 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
     };
   }
 
+  const requestUrl = new URL(gatewayUrl);
   const options = { method: "POST" };
 
-  if (usesZitaV1) {
+  if (usesZitaGet) {
     const deviceId = Number(gateway.Device || gateway.device);
     if (!Number.isSafeInteger(deviceId) || deviceId <= 0) {
       return { sent: false, reason: "Enter the numeric ZitaSMS Device ID in SMS Gateway settings." };
@@ -269,11 +273,10 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
       return { sent: false, reason: "Choose sim1 or sim2 in SMS Gateway settings." };
     }
 
-    options.headers = {
-      Authorization: `Bearer ${gatewaySecret}`,
-      "Content-Type": "application/json"
-    };
-    options.body = JSON.stringify({
+    options.method = "GET";
+    options.cache = "no-store";
+    requestUrl.search = new URLSearchParams({
+      api_key: gatewaySecret,
       device_id: deviceId,
       number: normalizedRecipient.replace(/^63(9\d{9})$/, "0$1"),
       message: normalizedMessage,
@@ -292,9 +295,10 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
     options.body = form;
   }
 
-  const response = await fetch(gatewayUrl, options);
+  const response = await fetch(requestUrl.href, options);
 
-  const responseText = await response.text();
+  const body = await response.text();
+  const responseText = usesZitaGet ? body.replaceAll(gatewaySecret, "[redacted]") : body;
   const { raw: rawResponse, parsed: parsedResponse } = parseGatewayResponse(responseText);
 
   if (!response.ok) {
@@ -327,6 +331,7 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
   };
 };
 
+exports.normalizeSmsGatewayUrl = normalizeSmsGatewayUrl;
 exports.sendDirectSms = sendSmsMessage;
 exports.sendDirectSmsWithGateway = async ({ recipient, message, gateway }) =>
   sendSmsMessage({ recipient, message, gatewayOverride: gateway });
