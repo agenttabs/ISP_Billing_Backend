@@ -1,4 +1,6 @@
 const mongoose = require("mongoose");
+const androidGateway = require("./android-sms-gateway.service");
+const { setTimeout: delay } = require("node:timers/promises");
 const collections = require("../config/collections");
 const { DEFAULT_COMPANY_NAME, getCompanyName } = require("./system-settings.service");
 
@@ -201,6 +203,29 @@ const isGatewaySuccess = ({ response, parsedResponse, rawResponse }) => {
   return response.ok;
 };
 
+const getZitaSmsRetryDelay = (response, body) => {
+  const status = String(body?.status || "").trim().toLowerCase();
+  const outcomeFlags = [body?.ok, body?.success, body?.sent, body?.result, body?.status];
+  const accepted = response.status === 202 || outcomeFlags.includes(true) ||
+    ["scheduled", "queued", "accepted", "sent", "success", "ok"].includes(status) ||
+    Number(body?.scheduled_count) > 0;
+  if (accepted) return null;
+
+  const rejected = outcomeFlags.includes(false) || ["failed", "rejected"].includes(status);
+  if (response.status !== 429 && !(rejected && (response.ok || response.status >= 500))) {
+    return null;
+  }
+
+  const retryAfter = response.headers.get("Retry-After");
+  if (!retryAfter) return 1_000;
+
+  const milliseconds = /^\d+$/.test(retryAfter)
+    ? Number(retryAfter) * 1_000
+    : Date.parse(retryAfter) - Date.now();
+  if (!Number.isFinite(milliseconds)) return 1_000;
+  return milliseconds <= 5_000 ? Math.max(0, milliseconds) : null;
+};
+
 const buildGatewayConfig = (gateway) => {
   const gatewayUrl = normalizeSmsGatewayUrl(
     gateway?.ApiUrl || gateway?.apiUrl || gateway?.URL || gateway?.url || process.env.ZITA_SMS_URL
@@ -239,6 +264,10 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
       sent: false,
       reason: "SMS message is empty."
     };
+  }
+
+  if (!gatewayOverride && await androidGateway.getProvider() === "ANDROID") {
+    return androidGateway.enqueue({ recipient: normalizedRecipient, message: normalizedMessage });
   }
 
   const gateway = gatewayOverride || (await getSmsGatewayConfig());
@@ -283,7 +312,6 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
       sim
     });
     options.redirect = "error";
-    options.signal = AbortSignal.timeout(30_000);
   } else {
     const form = new FormData();
     form.append("secret", gatewaySecret);
@@ -295,11 +323,23 @@ const sendSmsMessage = async ({ recipient, message, gatewayOverride = null }) =>
     options.body = form;
   }
 
-  const response = await fetch(requestUrl.href, options);
+  const sendRequest = async () => {
+    const response = await fetch(requestUrl.href, usesZitaGet
+      ? { ...options, signal: AbortSignal.timeout(30_000) }
+      : options);
+    const body = await response.text();
+    const responseText = usesZitaGet ? body.replaceAll(gatewaySecret, "[redacted]") : body;
+    return { response, responseText, ...parseGatewayResponse(responseText) };
+  };
 
-  const body = await response.text();
-  const responseText = usesZitaGet ? body.replaceAll(gatewaySecret, "[redacted]") : body;
-  const { raw: rawResponse, parsed: parsedResponse } = parseGatewayResponse(responseText);
+  let attempt = await sendRequest();
+  const retryDelay = usesZitaGet ? getZitaSmsRetryDelay(attempt.response, attempt.parsed) : null;
+  if (retryDelay !== null) {
+    await delay(retryDelay);
+    attempt = await sendRequest();
+  }
+
+  const { response, responseText, raw: rawResponse, parsed: parsedResponse } = attempt;
 
   if (!response.ok) {
     throw new Error(`SMS gateway error: ${response.status} ${responseText}`);
@@ -360,36 +400,7 @@ exports.sendPaymentReceivedSms = async ({
     };
   }
 
-  const [gateway, template] = await Promise.all([
-    getSmsGatewayConfig(),
-    getSmsTemplateByType("paymentreceived")
-  ]);
-
-  console.log("SMS PAYMENT GATEWAY:", {
-    serviceName: gateway?.ServiceName || gateway?.serviceName || "",
-    mode: gateway?.Mode || gateway?.mode || "devices",
-    device: gateway?.Device || gateway?.device || gateway?.Sim || gateway?.sim || "",
-    hasSecret: Boolean(gateway?.Secret || gateway?.secret)
-  });
-
-  const gatewaySecret = gateway?.Secret || gateway?.secret || "";
-  const gatewayDevice = gateway?.Device || gateway?.device || gateway?.Sim || gateway?.sim || "";
-
-  if (!gatewaySecret) {
-    console.log("SMS PAYMENT SKIPPED: missing secret.");
-    return {
-      sent: false,
-      reason: "SMS gateway secret is missing."
-    };
-  }
-
-  if (!String(gatewayDevice).trim()) {
-    console.log("SMS PAYMENT SKIPPED: missing device.");
-    return {
-      sent: false,
-      reason: "SMS gateway device is missing."
-    };
-  }
+  const template = await getSmsTemplateByType("paymentreceived");
 
   if (!template?.Body) {
     console.log("SMS PAYMENT SKIPPED: paymentreceived template not found.");
@@ -410,18 +421,7 @@ exports.sendPaymentReceivedSms = async ({
     NextDueDate: formatDate(nextDueDate)
   });
 
-  const result = await sendSmsMessage({
-    recipient,
-    message
-  });
-
-  console.log("SMS PAYMENT SENT:", {
-    recipient,
-    mode: gateway?.Mode || gateway?.mode || "devices",
-    responseText: result.response || ""
-  });
-
-  return result;
+  return sendSmsMessage({ recipient, message });
 };
 
 exports.sendPaymentReminderSms = async ({
@@ -440,28 +440,7 @@ exports.sendPaymentReminderSms = async ({
     };
   }
 
-  const [gateway, template] = await Promise.all([
-    getSmsGatewayConfig(),
-    getSmsTemplateByType("paymentreminder")
-  ]);
-
-  const gatewaySecret = gateway?.Secret || gateway?.secret || "";
-  const gatewayDevice =
-    gateway?.Device || gateway?.device || gateway?.Sim || gateway?.sim || "";
-
-  if (!gatewaySecret) {
-    return {
-      sent: false,
-      reason: "SMS gateway secret is missing."
-    };
-  }
-
-  if (!String(gatewayDevice).trim()) {
-    return {
-      sent: false,
-      reason: "SMS gateway device is missing."
-    };
-  }
+  const template = await getSmsTemplateByType("paymentreminder");
 
   if (!template?.Body) {
     return {
@@ -503,28 +482,7 @@ exports.sendPaymentCorrectionSms = async ({
     };
   }
 
-  const [gateway, template] = await Promise.all([
-    getSmsGatewayConfig(),
-    getSmsTemplateByType("paymentcorrection")
-  ]);
-
-  const gatewaySecret = gateway?.Secret || gateway?.secret || "";
-  const gatewayDevice =
-    gateway?.Device || gateway?.device || gateway?.Sim || gateway?.sim || "";
-
-  if (!gatewaySecret) {
-    return {
-      sent: false,
-      reason: "SMS gateway secret is missing."
-    };
-  }
-
-  if (!String(gatewayDevice).trim()) {
-    return {
-      sent: false,
-      reason: "SMS gateway device is missing."
-    };
-  }
+  const template = await getSmsTemplateByType("paymentcorrection");
 
   if (!template?.Body) {
     return {

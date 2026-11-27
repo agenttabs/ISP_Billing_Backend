@@ -9,10 +9,12 @@ const installationRoutes = require("./Routes/installation.routes");
 const repairRoutes = require("./Routes/repair.routes");
 const reportRoutes = require("./Routes/report.routes");
 const expenseRoutes = require("./Routes/expense.routes");
+const absenceRoutes = require("./Routes/absence.routes");
 const napRoutes = require("./Routes/nap.routes");
 const netplanRoutes = require("./Routes/netplan.routes");
 const smsRoutes = require("./Routes/sms.routes");
 const smsGatewayRoutes = require("./Routes/sms-gateway.routes");
+const { startSmsHistoryCleanup } = require("./services/android-sms-gateway.service");
 const smsBatchRoutes = require("./Routes/sms-batch.routes");
 const smsPaymentRoutes = require("./Routes/sms-payment.routes");
 const emailNotificationRoutes = require("./Routes/email-notification.routes");
@@ -75,6 +77,7 @@ app.use("/api", installationRoutes);
 app.use("/api", repairRoutes);
 app.use("/api", reportRoutes);
 app.use("/api", expenseRoutes);
+app.use("/api", absenceRoutes);
 app.use("/api", napRoutes);
 app.use("/api", netplanRoutes);
 app.use("/api", smsRoutes);
@@ -106,6 +109,7 @@ const startServer = async () => {
 
   startEmailNotificationScheduler();
   startSmsBatchScheduler();
+  startSmsHistoryCleanup();
   startMikrotikCheckerScheduler();
   startMikrotikDcBatchScheduler();
   startMikrotikDueDisconnectBatchScheduler();

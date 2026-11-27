@@ -4,6 +4,7 @@ const controller = require("../controller/sms-gateway.controller");
 const { protect, authorize } = require("../middleware/auth.middleware");
 
 const router = express.Router();
+router.use("/android-sms-gateway", require("./android-sms-gateway.routes"));
 
 router.get(
   "/sms-gateways",
