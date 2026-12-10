@@ -19,4 +19,18 @@ router.put(
   controller.savePrintReceiptConfig
 );
 
+router.post(
+  "/print-receipt/server/test",
+  protect,
+  authorize("ADMIN"),
+  controller.printFromServer
+);
+
+router.post(
+  "/print-receipt/server/:receiptId",
+  protect,
+  authorize("ADMIN", "CASHIER"),
+  controller.printFromServer
+);
+
 module.exports = router;

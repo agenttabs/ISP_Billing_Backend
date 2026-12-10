@@ -2,6 +2,7 @@
 const { ObjectId } = mongoose.Types;
 const collections = require("../config/collections");
 const { writeAuditLog } = require("../services/audit-log.service");
+const pendingDatesStart = "2026-09-01";
 
 const normalizePaymentMethod = (row) =>
   String(row.PaymentMethod || row.MOP || "")
@@ -113,15 +114,15 @@ const normalizeRequestedDate = (value) => {
   ).padStart(2, "0")}`;
 };
 
-const isDateOnRequestedDay = (value, requestedDate) => {
+const getVerificationDay = (value) => {
   const parsed = parseDateValue(value);
-  if (!parsed) return false;
+  if (!parsed) return "";
 
   const yyyy = parsed.getFullYear();
   const mm = String(parsed.getMonth() + 1).padStart(2, "0");
   const dd = String(parsed.getDate()).padStart(2, "0");
 
-  return `${yyyy}-${mm}-${dd}` === normalizeRequestedDate(requestedDate);
+  return `${yyyy}-${mm}-${dd}`;
 };
 
 const getVerificationDateCandidate = (row) =>
@@ -456,11 +457,19 @@ exports.getPendingTransactions = async (req, res) => {
     const { byId: printLookupById, byReference: printLookupByReference } =
       buildPrintLookupMaps(printRows);
 
+    const pendingByDate = new Map();
     const pendingTransactions = rows
       .map((row) => enrichEarningRowWithPrint(row, printLookupById, printLookupByReference))
       .filter((row) => row?.Verified !== true)
-      .filter((row) => isDateOnRequestedDay(getVerificationDateCandidate(row), requestedDate))
       .filter(isNonCashPayment)
+      .filter((row) => {
+        const date = getVerificationDay(getVerificationDateCandidate(row));
+        if (!date) return false;
+        if (date >= pendingDatesStart) {
+          pendingByDate.set(date, (pendingByDate.get(date) || 0) + 1);
+        }
+        return date === requestedDate;
+      })
       .map((row) => {
         const verificationLine = getVerificationLine(row);
         const paymentBreakdown = getPaymentBreakdownLines(row);
@@ -510,6 +519,7 @@ exports.getPendingTransactions = async (req, res) => {
     res.json({
       requestedDate,
       count: pendingTransactions.length,
+      pendingDates: [...pendingByDate.keys()].sort().map((date) => ({ date, count: pendingByDate.get(date) })),
       records: pendingTransactions
     });
   } catch (err) {

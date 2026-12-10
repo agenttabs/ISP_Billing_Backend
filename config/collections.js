@@ -31,6 +31,8 @@ const collections = {
   earnings: process.env.EARNINGS_COLLECTION || "Earnings",
   expense: process.env.EXPENSE_COLLECTION || "Expenses",
   absences: process.env.ABSENCES_COLLECTION || "Absences",
+  inventoryModems: "InventoryModems",
+  inventorySupplies: "InventorySupplies",
   nap: process.env.NAP_COLLECTION || "NAP",
   clientBypass: process.env.CLIENT_BYPASS_COLLECTION || "ClientBypass",
   smsBatchProgram: process.env.SMS_BATCH_PROGRAM_COLLECTION || "SMSBatchProgram",

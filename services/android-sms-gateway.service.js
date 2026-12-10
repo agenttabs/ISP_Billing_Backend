@@ -272,10 +272,16 @@ const manilaDay = (date) => {
   return new Date(utcDay.getTime() - MANILA_OFFSET_MS);
 };
 
-exports.listJobs = async (before, from, to) => {
+exports.listJobs = async ({ before, from, to, page, search, status }) => {
   const pageSize = 30;
   const cursor = before === undefined ? null : getJobId(before);
   if (before !== undefined && !cursor) return null;
+
+  const numbered = page !== undefined;
+  if (numbered && (cursor || typeof page !== "string" || !/^[1-9]\d*$/.test(page) ||
+      !Number.isSafeInteger(Number(page)))) return null;
+  if (search !== undefined && (typeof search !== "string" || search.length > 1600)) return null;
+  if (status !== undefined && status !== "SENT") return null;
 
   const start = from === undefined ? null : manilaDay(from);
   const end = to === undefined ? null : manilaDay(to);
@@ -290,9 +296,19 @@ exports.listJobs = async (before, from, to) => {
       ...(end ? { $lt: new Date(end.getTime() + DAY_MS) } : {})
     };
   }
-  const records = await jobs().find(filter, {
+  const term = search?.trim();
+  if (term) {
+    const match = { $regex: term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
+    filter.$or = [{ recipient: match }, { message: match }];
+  }
+  if (status) filter.status = status;
+
+  const collection = jobs();
+  const totalPages = numbered ? Math.ceil(await collection.countDocuments(filter) / pageSize) : 0;
+  const currentPage = numbered ? Math.min(Number(page), Math.max(1, totalPages)) : 1;
+  const records = await collection.find(filter, {
     projection: { recipient: 1, message: 1, status: 1, createdAt: 1, startedAt: 1, claimExpiresAt: 1, reportedAt: 1 }
-  }).sort({ _id: -1 }).limit(pageSize + 1).toArray();
+  }).sort({ _id: -1 }).skip((currentPage - 1) * pageSize).limit(numbered ? pageSize : pageSize + 1).toArray();
 
   const now = Date.now();
   const rows = records.slice(0, pageSize).map((job) => {
@@ -314,5 +330,6 @@ exports.listJobs = async (before, from, to) => {
     };
   });
 
+  if (numbered) return { rows, page: currentPage, totalPages };
   return { rows, nextCursor: records.length > pageSize ? rows[rows.length - 1].id : null };
 };

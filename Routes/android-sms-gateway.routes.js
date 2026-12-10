@@ -35,10 +35,9 @@ router.put("/token", ...admin, handle(async (req, res) => {
 }));
 router.post("/token", ...admin, handle(async (_req, res) => res.json({ token: await gateway.issueDeviceToken() })));
 router.get("/jobs", ...admin, handle(async (req, res) => {
-  const { before, from, to } = req.query;
-  const page = await gateway.listJobs(before, from, to);
-  if (!page) return res.status(400).json({ error: "Invalid SMS history date range or page." });
-  return res.json(page);
+  const results = await gateway.listJobs(req.query);
+  if (!results) return res.status(400).json({ error: "Invalid SMS history filters or page." });
+  return res.json(results);
 }));
 router.get("/retention", ...admin, handle(async (_req, res) => {
   return res.json({ retentionDays: await gateway.getRetentionDays() });

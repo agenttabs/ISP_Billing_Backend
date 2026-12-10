@@ -907,10 +907,10 @@ const getDashboardActorFilter = (req) => {
     normalizeActorToken(actorUsername)
   ].filter(Boolean);
   const actorType = String(req.user?.type || req.user?.role || "").trim().toUpperCase();
+  const { start, end } = getTodayRange();
 
   return (row) => {
     const transactionDate = getEarningTransactionDateValue(row);
-    const { start, end } = getTodayRange();
 
     if (!(transactionDate >= start && transactionDate <= end)) {
       return false;
@@ -1331,16 +1331,20 @@ exports.getDashboardSummary = async (req, res) => {
   try {
     const db = mongoose.connection.db;
     const userType = String(req.user?.type || req.user?.role || "").trim().toUpperCase();
-    const clients = await db
-      .collection(collections.clients)
-      .find({}, { projection: getDashboardClientProjection() })
-      .toArray();
-    const graceDays = await getDisconnectAfterDueDays();
-    const clientSummary = summarizeDashboardClients(clients, graceDays);
-    const paymentTotals =
-      userType === "ADMIN"
-        ? await getDashboardPaymentTotalsFromEarnings(db)
-        : getEmptyDashboardPaymentTotals();
+    const [clients, graceDays, bypassRows, paymentTotals] = await Promise.all([
+      db.collection(collections.clients).find({}, { projection: getDashboardClientProjection() }).toArray(),
+      getDisconnectAfterDueDays(),
+      userType === "CASHIER"
+        ? db.collection(collections.clientBypass).find({}, {
+            projection: { AccountNameKey: 1, AccountName: 1, AccountNumberKey: 1, AccountNumber: 1, ClientId: 1 }
+          }).toArray()
+        : [],
+      userType === "ADMIN" ? getDashboardPaymentTotalsFromEarnings(db) : getEmptyDashboardPaymentTotals()
+    ]);
+    const clientSummary = summarizeDashboardClients(
+      userType === "CASHIER" ? excludeBypassDashboardClients(clients, bypassRows) : clients,
+      graceDays
+    );
 
     res.json({
       ...clientSummary,
@@ -1390,9 +1394,17 @@ exports.getDashboardExpensesToday = async (req, res) => {
       filterParts.push(ownerFilter);
     }
 
-    const rows = await db
-      .collection(collections.expense)
-      .find(filterParts.length === 1 ? filterParts[0] : { $and: filterParts })
+    const collection = db.collection(collections.expense);
+    const filter = filterParts.length === 1 ? filterParts[0] : { $and: filterParts };
+    if (req.query.summaryOnly === "1") {
+      const amounts = await collection.find(filter, { projection: { _id: 0, Amount: 1 } }).toArray();
+      return res.json({
+        total: amounts.length,
+        amount: amounts.reduce((sum, row) => sum + parseMoneyValue(row.Amount), 0)
+      });
+    }
+    const rows = await collection
+      .find(filter)
       .sort({ createdAt: -1, LogDate: -1 })
       .toArray();
 
@@ -2285,6 +2297,7 @@ exports.getEarnings = async (req, res) => {
     const earningsCollection = db.collection(collections.earnings);
     const printCollection = db.collection(collections.print);
     const userType = String(req.user.type || req.user.role || "").toUpperCase();
+    const cashierDashboard = userType === "CASHIER" && req.query.view === "dashboard";
     let rangeStart = null;
     let rangeEnd = null;
 
@@ -2354,7 +2367,16 @@ exports.getEarnings = async (req, res) => {
       MOPRef: 1,
       ReferenceNumber: 1,
       PaymentReceipt: 1,
-      TransactionCode: 1,
+      TransactionCode: 1
+    };
+
+    if (cashierDashboard) {
+      const rows = await earningsCollection.find(earningsFilter, { projection: earningsProjection }).toArray();
+      return res.json(rows.filter(getDashboardActorFilter(req)));
+    }
+
+    const reportProjection = {
+      ...earningsProjection,
       TransferDate: 1,
       GCashTransferDate: 1,
       ReceiverLast4: 1,
@@ -2369,7 +2391,7 @@ exports.getEarnings = async (req, res) => {
     };
 
     const earnings = await earningsCollection
-      .find(earningsFilter, { projection: earningsProjection })
+      .find(earningsFilter, { projection: reportProjection })
       .toArray();
 
     const verificationLookup = new Map();

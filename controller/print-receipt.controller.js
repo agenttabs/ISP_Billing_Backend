@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const collections = require("../config/collections");
 const { writeAuditLog } = require("../services/audit-log.service");
 const { DEFAULT_COMPANY_NAME } = require("../services/system-settings.service");
+const { getPrinterAddress, buildReceipt, sendReceipt } = require("../services/server-receipt-printer.service");
 
 const DEFAULT_FOOTER_NOTE = "Please keep this receipt as proof of payment.\nThank you for your payment.";
 
@@ -17,6 +18,7 @@ const defaultPrintReceiptConfig = () => ({
   NetworkPrinterPort: "9100",
   EnablePrinting: true,
   UseDirectPrint: true,
+  UseQzTray: true,
   ShowSubscriptionCover: true,
   ShowContactNumber: true,
   ShowReference: true,
@@ -54,6 +56,7 @@ const sanitizeConfig = (config = {}) => {
     UseDirectPrint: Boolean(
       config.UseDirectPrint ?? defaults.UseDirectPrint
     ),
+    UseQzTray: config.UseQzTray !== false,
     ShowSubscriptionCover: Boolean(
       config.ShowSubscriptionCover ?? defaults.ShowSubscriptionCover
     ),
@@ -91,6 +94,9 @@ exports.savePrintReceiptConfig = async (req, res) => {
       updatedAt: new Date()
     });
     const { _id, ...nextConfig } = mergedConfig;
+    if (nextConfig.UseDirectPrint && !nextConfig.UseQzTray && !getPrinterAddress(nextConfig)) {
+      return res.status(400).json({ error: "Server printing requires a network printer with a private IPv4 address and a valid TCP port." });
+    }
 
     if (current?._id) {
       await collection.updateOne(
@@ -123,6 +129,61 @@ exports.savePrintReceiptConfig = async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+};
+
+exports.printFromServer = async (req, res) => {
+  const { receiptId } = req.params;
+  if (receiptId && !mongoose.Types.ObjectId.isValid(receiptId)) {
+    return res.status(400).json({ error: "Invalid receipt ID." });
+  }
+
+  try {
+    const config = sanitizeConfig(await getReceiptCollection().findOne({}) || {});
+    if (!config.EnablePrinting) {
+      return res.status(409).json({ error: "Receipt printing is disabled." });
+    }
+    if (receiptId && (!config.UseDirectPrint || config.UseQzTray)) {
+      return res.status(409).json({ error: "Server printing is disabled in the saved receipt settings." });
+    }
+    const address = getPrinterAddress(config);
+    if (!address) {
+      return res.status(409).json({ error: "Save a network printer with a private IPv4 address and TCP port before testing server printing." });
+    }
+
+    let receipt;
+    let earnings;
+    let client;
+    if (receiptId) {
+      const db = mongoose.connection.db;
+      receipt = await db.collection(collections.print).findOne(
+        { _id: new mongoose.Types.ObjectId(receiptId) },
+        { projection: { ReceiptImage: 0, ReceiptImageDataUrl: 0 } }
+      );
+      if (!receipt) return res.status(404).json({ error: "Saved receipt was not found." });
+      const clientId = String(receipt.ClientId || "");
+      [earnings, client] = await Promise.all([
+        db.collection(collections.earnings).find({ PrintId: { $in: [receiptId, receipt._id] } }, {
+          projection: { MOP: 1, PaymentMethod: 1, Cash: 1, TotalAmount: 1, MOPRef: 1, ReferenceNumber: 1 }
+        }).sort({ _id: 1 }).limit(100).toArray(),
+        config.ShowContactNumber && !receipt.ContactNumber && mongoose.Types.ObjectId.isValid(clientId)
+          ? db.collection(collections.clients).findOne({ _id: new mongoose.Types.ObjectId(clientId) }, {
+              projection: { ContactNumber: 1 }
+            })
+          : null
+      ]);
+    }
+
+    const bytes = buildReceipt(config, receipt, earnings, client || {});
+    try {
+      await sendReceipt(address, bytes);
+    } catch {
+      return res.status(502).json({ error: `Billing server could not send the receipt to ${address.host}:${address.port}. Check the printer connection from the server.` });
+    }
+    return res.json({ sent: true });
+  } catch (err) {
+    console.error("Server receipt printing error:", err.message);
+    return res.status(500).json({ error: "Could not prepare the receipt for server printing." });
   }
 };
 
