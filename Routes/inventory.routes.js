@@ -1,7 +1,12 @@
 const express = require("express");
 const mongoose = require("mongoose");
+const { randomUUID } = require("node:crypto");
 const collections = require("../config/collections");
 const { protect, authorize } = require("../middleware/auth.middleware");
+const {
+  getPendingModemReplacement, installableModemFilter, installationFields, linkInstalledModem,
+  readInventoryCode: readCode, replacementNotReserved, replaceInstalledModem
+} = require("../services/customer-modem.service");
 
 const router = express.Router();
 const modems = () => mongoose.connection.db.collection(collections.inventoryModems);
@@ -12,13 +17,13 @@ const maximumStock = 1_000_000_000_000;
 const issueEditWindowMs = 24 * 60 * 60 * 1000;
 const modemReleaseLimit = 50;
 const modemReleaseFields = { technicianId: "", technicianName: "", releasedBy: "", releasedAt: "", releaseRequestId: "" };
+const fieldAbsent = { $exists: false };
+const officeModemFilter = {
+  releasedAt: fieldAbsent, brokenAt: fieldAbsent, installedClientId: fieldAbsent, pendingCustomerReturn: fieldAbsent
+};
+const modemView = { _id: 0, releaseRequestId: 0, cancelledReleaseRequestIds: 0, lastRepair: 0, customerReturnHistory: 0 };
 const editDeadline = (issuedAt) => new Date(new Date(issuedAt).getTime() + issueEditWindowMs);
 
-const readCode = (value) => {
-  if (typeof value !== "string") return null;
-  const code = value.trim();
-  return /^[ -~]{1,128}$/.test(code) && /[A-Za-z0-9]/.test(code) ? code : null;
-};
 const staffName = (user) => user.username || user.name || String(user.id || "");
 const readQuantity = (value) => (
   typeof value === "number" && Number.isFinite(value) && value >= 0 &&
@@ -49,8 +54,15 @@ router.get("/inventory/summary", ...staff, async (_req, res) => {
       { $group: {
         _id: null,
         total: { $sum: 1 },
-        released: { $sum: { $cond: [{ $ifNull: ["$releasedAt", false] }, 1, 0] } },
-        broken: { $sum: { $cond: [{ $ifNull: ["$brokenAt", false] }, 1, 0] } }
+        office: { $sum: { $cond: [{ $and: [
+          { $not: [{ $ifNull: ["$releasedAt", false] }] },
+          { $not: [{ $ifNull: ["$brokenAt", false] }] },
+          { $not: [{ $ifNull: ["$installedClientId", false] }] },
+          { $not: [{ $ifNull: ["$pendingCustomerReturn", false] }] }
+        ] }, 1, 0] } },
+        broken: { $sum: { $cond: [{ $ifNull: ["$brokenAt", false] }, 1, 0] } },
+        installed: { $sum: { $cond: [{ $ifNull: ["$installedClientId", false] }, 1, 0] } },
+        pending: { $sum: { $cond: [{ $ifNull: ["$pendingCustomerReturn", false] }, 1, 0] } }
       } }
     ]).toArray(),
     supplies().aggregate([
@@ -67,12 +79,14 @@ router.get("/inventory/summary", ...staff, async (_req, res) => {
       { $sort: { _id: 1 } }
     ]).toArray()
   ]);
-  const modem = modemRows[0] || { total: 0, released: 0, broken: 0 };
+  const modem = modemRows[0] || { total: 0, office: 0, broken: 0, installed: 0, pending: 0 };
   return res.json({
     modems: modem.total,
-    modemsInOffice: modem.total - modem.released,
-    modemsWithTechnicians: modem.released - modem.broken,
+    modemsInOffice: modem.office,
+    modemsWithTechnicians: modem.total - modem.office - modem.broken - modem.installed - modem.pending,
     modemsBroken: modem.broken,
+    modemsInstalled: modem.installed,
+    modemsForReceive: modem.pending,
     supplyTypes: units.reduce((total, row) => total + row.itemTypes, 0),
     supplyUnits: units.map((row) => ({
       unit: row._id,
@@ -83,9 +97,9 @@ router.get("/inventory/summary", ...staff, async (_req, res) => {
 });
 
 router.get("/inventory/modems", ...staff, async (req, res) => {
-  const projection = { _id: 0, releaseRequestId: 0, cancelledReleaseRequestIds: 0, lastRepair: 0 };
+  const projection = modemView;
   if (req.query.serial === undefined) {
-    const rows = await modems().find({}, { projection })
+    const rows = await modems().find({ receivedAt: { $exists: true } }, { projection })
       .sort({ receivedAt: -1, _id: 1 }).limit(30).toArray();
     return res.json(rows);
   }
@@ -105,9 +119,17 @@ router.post("/inventory/modems", ...staff, async (req, res) => {
     return res.status(400).json({ error: "Enter the modem model and a valid serial number." });
   }
 
+  const mac = req.body?.macAddress;
+  const macInput = typeof mac === "string" ? mac.trim().toUpperCase() : "";
+  const macPattern = /^(?:[0-9A-F]{12}|[0-9A-F]{2}([:\- ])(?:[0-9A-F]{2}\1){4}[0-9A-F]{2})$/;
+  if ((mac != null && typeof mac !== "string") || (macInput && !macPattern.test(macInput))) {
+    return res.status(400).json({ error: "Enter a valid modem MAC address." });
+  }
+
   const modem = {
     serial,
     model,
+    ...(macInput && { macAddress: macInput.replace(/[:\- ]/g, "").match(/.{2}/g).join(":") }),
     receivedAt: new Date(),
     receivedBy: staffName(req.user)
   };
@@ -116,6 +138,12 @@ router.post("/inventory/modems", ...staff, async (req, res) => {
     await modems().insertOne({ _id: serial.toUpperCase(), ...modem });
   } catch (error) {
     if (error.code === 11000) {
+      const existing = await modems().findOne({ _id: serial.toUpperCase() }, {
+        projection: { installedClientId: 1, pendingCustomerReturn: 1 }
+      });
+      if (existing?.installedClientId || existing?.pendingCustomerReturn) {
+        return res.status(409).json({ error: "This is a customer modem. Queue the return and receive it from For Receive." });
+      }
       return res.status(409).json({ error: "A modem with that serial number is already in inventory." });
     }
     throw error;
@@ -132,7 +160,7 @@ router.delete("/inventory/modems", protect, authorize("ADMIN"), async (req, res)
 
   const collection = modems();
   const id = serial.toUpperCase();
-  const result = await collection.deleteOne({ _id: id, receivedAt, releasedAt: { $exists: false } });
+  const result = await collection.deleteOne({ _id: id, receivedAt, ...officeModemFilter });
   if (result.deletedCount) return res.status(204).end();
 
   const current = await collection.findOne({ _id: id }, { projection: { releasedAt: 1 } });
@@ -144,31 +172,192 @@ router.delete("/inventory/modems", protect, authorize("ADMIN"), async (req, res)
 });
 
 router.get("/inventory/modems/available", ...staff, async (req, res) => {
-  const { search = "", page = "1" } = req.query;
+  const { search = "", page = "1", stock = "office" } = req.query;
   if (typeof search !== "string" || search.length > 128 ||
-      typeof page !== "string" || !/^[1-9]\d{0,4}$/.test(page)) {
+      typeof page !== "string" || !/^[1-9]\d{0,4}$/.test(page) ||
+      !["office", "released"].includes(stock)) {
     return res.status(400).json({ error: "Invalid modem search or page." });
   }
 
-  const filter = { releasedAt: { $exists: false } };
+  const filter = stock === "released" ? { ...installableModemFilter } : { ...officeModemFilter };
   const term = search.trim();
   if (term) {
     const match = { $regex: term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
     filter.$or = [{ serial: match }, { model: match }];
+    if (stock === "released") filter.$or.push({ technicianName: match });
   }
   const pageSize = 30;
-  const rows = await modems().find(filter, { projection: { _id: 0, serial: 1, model: 1 } })
+  const projection = { _id: 0, serial: 1, model: 1, ...(stock === "released" && { technicianName: 1 }) };
+  const rows = await modems().find(filter, { projection })
     .sort({ _id: 1 }).skip((Number(page) - 1) * pageSize).limit(pageSize + 1).toArray();
   return res.json({ rows: rows.slice(0, pageSize), hasNext: rows.length > pageSize });
+});
+
+const sendInstallResult = (res, result) => {
+  if (result === "linked") return res.status(204).end();
+  if (result === "client-has-modem") {
+    return res.status(409).json({ error: "This customer already has an installed modem. Queue the old modem for return first." });
+  }
+  if (result === "old-modem-changed") {
+    return res.status(409).json({ error: "The installed modem changed. Reload the client before replacing it." });
+  }
+  if (result === "replacement-in-progress") {
+    return res.status(409).json({ error: "This client has a replacement in progress. Finish it in Update Client." });
+  }
+  return res.status(409).json({ error: "Select an existing modem released to a technician and ready to install." });
+};
+
+router.get("/inventory/modems/client/:clientId", ...staff, async (req, res) => {
+  const { clientId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(clientId)) {
+    return res.status(400).json({ error: "Invalid customer account." });
+  }
+  const id = new mongoose.Types.ObjectId(clientId).toHexString();
+  const [modem, pending] = await Promise.all([
+    modems().findOne({ installedClientId: id }, {
+      projection: { _id: 0, serial: 1, model: 1, installedAt: 1, installationSource: 1, oltInstallation: 1, macAddress: 1 }
+    }),
+    getPendingModemReplacement(id)
+  ]);
+  const oltDetails = pending?.replacementReservation.oltDetails;
+  const replacement = pending && {
+    serial: pending.serial, model: oltDetails?.model || pending.model,
+    macAddress: oltDetails?.macAddress || pending.macAddress,
+    olt: oltDetails?.oltInstallation,
+    previousSerial: pending.replacementReservation.previousSerial, pending: true
+  };
+  res.set("Cache-Control", "no-store");
+  return res.json({ modem, replacement });
+});
+
+router.post("/inventory/modems/client/:clientId", ...staff, async (req, res) => {
+  const { clientId } = req.params;
+  const serial = readCode(req.body?.serial);
+  const previousSerial = readCode(req.body?.previousSerial);
+  if (!serial || !mongoose.Types.ObjectId.isValid(clientId)) {
+    return res.status(400).json({ error: "Select a released modem and a valid customer account." });
+  }
+  if (req.body?.previousSerial !== undefined &&
+    (!previousSerial || previousSerial.toUpperCase() === serial.toUpperCase())) {
+    return res.status(400).json({ error: "Choose a different modem to replace the installed modem." });
+  }
+  const client = await mongoose.connection.db.collection(collections.clients)
+    .findOne({ _id: new mongoose.Types.ObjectId(clientId) }, {
+      projection: { ClientName: 1, AccountName: 1, AccountNumber: 1 }
+    });
+  if (!client) return res.status(404).json({ error: "Customer account was not found." });
+  if (previousSerial) {
+    return sendInstallResult(res, await replaceInstalledModem({ serial, previousSerial, client, staff: staffName(req.user) }));
+  }
+  return sendInstallResult(res, await linkInstalledModem(serial, client));
+});
+
+router.post("/inventory/modems/install", ...staff, async (req, res) => {
+  const serial = readCode(req.body?.serial);
+  const account = readCode(req.body?.account);
+  if (!serial || !account) return res.status(400).json({ error: "Enter the modem serial and the customer's Billing account number or name." });
+
+  const clients = await mongoose.connection.db.collection(collections.clients)
+    .find({ $or: [{ AccountNumber: account }, { AccountName: account }] }, {
+      projection: { ClientName: 1, AccountName: 1, AccountNumber: 1 }
+    }).limit(2).toArray();
+  if (clients.length !== 1) {
+    return res.status(409).json({ error: "Could not identify one customer. Enter the exact Billing account number." });
+  }
+  return sendInstallResult(res, await linkInstalledModem(serial, clients[0]));
+});
+
+router.get("/inventory/modems/customer-returns", ...staff, async (req, res) => {
+  const { page } = req.query;
+  if (page !== undefined && (typeof page !== "string" || !/^[1-9]\d{0,4}$/.test(page))) {
+    return res.status(400).json({ error: "Invalid modem returns page." });
+  }
+  const query = modems().find({ pendingCustomerReturn: { $exists: true } }, {
+    projection: { _id: 0, serial: 1, model: 1, pendingCustomerReturn: 1 }
+  }).sort({ "pendingCustomerReturn.queuedAt": 1, _id: 1 });
+  if (page === undefined) return res.json(await query.toArray());
+  const pageSize = 30;
+  const rows = await query.skip((Number(page) - 1) * pageSize).limit(pageSize + 1).toArray();
+  return res.json({ rows: rows.slice(0, pageSize), hasNext: rows.length > pageSize });
+});
+
+router.post("/inventory/modems/customer-returns", ...staff, async (req, res) => {
+  const serial = readCode(req.body?.serial);
+  const { clientId, reason } = req.body ?? {};
+  if ((!serial && clientId === undefined) || (serial && clientId !== undefined) ||
+      (clientId !== undefined && (typeof clientId !== "string" || !mongoose.Types.ObjectId.isValid(clientId))) ||
+      !["replacement", "pullout"].includes(reason)) {
+    return res.status(400).json({ error: "Select a customer modem and a return reason." });
+  }
+
+  const collection = modems();
+  const selector = serial ? { _id: serial.toUpperCase(), installedClientId: { $exists: true } } : { installedClientId: clientId };
+  const current = await collection.findOne(selector, {
+    projection: { installedClientId: 1, installedCustomer: 1, installedAt: 1 }
+  });
+  if (!current && clientId) return res.json({ queued: false });
+  if (!current) return res.status(409).json({ error: "This serial is not currently installed on a customer account." });
+
+  const result = await collection.updateOne({
+    _id: current._id, installedClientId: current.installedClientId, installedAt: current.installedAt
+  }, {
+    $unset: installationFields,
+    $set: { pendingCustomerReturn: {
+      id: randomUUID(), clientId: current.installedClientId, customer: current.installedCustomer,
+      installedAt: current.installedAt, reason, queuedAt: new Date(), queuedBy: staffName(req.user)
+    } }
+  });
+  if (result.matchedCount) return res.json({ queued: true });
+  return res.status(409).json({ error: "The modem assignment changed. Refresh and try again." });
+});
+
+router.post("/inventory/modems/customer-returns/receive", ...staff, async (req, res) => {
+  const serial = readCode(req.body?.serial);
+  const { returnId, condition } = req.body ?? {};
+  if (!serial || typeof returnId !== "string" || !/^[a-f0-9-]{36}$/.test(returnId) ||
+      !["working", "defective"].includes(condition)) {
+    return res.status(400).json({ error: "Select a pending return and its condition." });
+  }
+
+  const collection = modems();
+  const selector = { _id: serial.toUpperCase(), "pendingCustomerReturn.id": returnId };
+  const current = await collection.findOne(selector, { projection: { pendingCustomerReturn: 1, releaseRequestId: 1, receivedAt: 1 } });
+  if (!current) return res.status(409).json({ error: "This modem is no longer pending receipt. Refresh the list." });
+
+  const { pendingCustomerReturn, releaseRequestId } = current;
+  if (pendingCustomerReturn.replacementSerial && await collection.findOne({
+    _id: pendingCustomerReturn.replacementSerial, "replacementReservation.id": returnId
+  }, { projection: { _id: 1 } })) {
+    return res.status(409).json({ error: "Finish the modem replacement in Update Client before receiving this modem." });
+  }
+
+  const returnedAt = new Date();
+  const returnedBy = staffName(req.user);
+  const update = {
+    $unset: { pendingCustomerReturn: "" },
+    $push: { customerReturnHistory: { ...pendingCustomerReturn, condition, returnedAt, returnedBy } }
+  };
+  if (condition === "defective") {
+    Object.assign(update, { $set: {
+      brokenAt: returnedAt, brokenBy: returnedBy, returnedFromCustomer: pendingCustomerReturn.customer
+    } });
+  } else {
+    Object.assign(update.$unset, modemReleaseFields);
+    if (releaseRequestId) update.$addToSet = { cancelledReleaseRequestIds: releaseRequestId };
+  }
+  if (!current.receivedAt) update.$set = { ...update.$set, receivedAt: returnedAt, receivedBy: returnedBy };
+  const result = await collection.updateOne(selector, update);
+  if (result.matchedCount) return res.status(204).end();
+  return res.status(409).json({ error: "This modem was already received. Refresh the list." });
 });
 
 router.get("/inventory/modems/release", ...staff, async (req, res) => {
   const brokenOnly = req.query.status === "broken";
   const filter = brokenOnly
     ? { brokenAt: { $exists: true } }
-    : { releasedAt: { $exists: true }, brokenAt: { $exists: false } };
+    : { ...installableModemFilter };
   const query = modems().find(filter, {
-    projection: { _id: 0, releaseRequestId: 0, cancelledReleaseRequestIds: 0, lastRepair: 0 }
+    projection: modemView
   });
   const historyQuery = brokenOnly
     ? query.sort({ brokenAt: -1, _id: 1 })
@@ -197,7 +386,7 @@ router.delete("/inventory/modems/release", protect, authorize("ADMIN"), async (r
   const result = await collection.updateOne(
     {
       _id: release._id, releasedAt, releaseRequestId: releaseRequestId ?? { $exists: false },
-      brokenAt: { $exists: false }
+      brokenAt: fieldAbsent, installedClientId: fieldAbsent, pendingCustomerReturn: fieldAbsent, ...replacementNotReserved
     },
     {
       $unset: modemReleaseFields,
@@ -214,13 +403,18 @@ router.patch("/inventory/modems/release/broken", protect, authorize("ADMIN"), as
   const releasedAt = typeof releasedAtValue === "string" ? new Date(releasedAtValue) : null;
   const restoring = brokenAtValue !== undefined;
   const brokenAt = typeof brokenAtValue === "string" ? new Date(brokenAtValue) : null;
-  if (!serial || !releasedAt || !Number.isFinite(releasedAt.getTime()) ||
+  const withoutRelease = restoring && releasedAtValue === undefined;
+  if (!serial || (!withoutRelease && (!releasedAt || !Number.isFinite(releasedAt.getTime()))) ||
       (restoring && (!brokenAt || !Number.isFinite(brokenAt.getTime())))) {
     return res.status(400).json({ error: "Select a valid modem release to update." });
   }
 
   const collection = modems();
-  const filter = { _id: serial.toUpperCase(), releasedAt, brokenAt: restoring ? brokenAt : { $exists: false } };
+  const filter = {
+    _id: serial.toUpperCase(), releasedAt: withoutRelease ? fieldAbsent : releasedAt,
+    brokenAt: restoring ? brokenAt : fieldAbsent,
+    installedClientId: fieldAbsent, pendingCustomerReturn: fieldAbsent, ...replacementNotReserved
+  };
   let update = { $set: { brokenAt: new Date(), brokenBy: staffName(req.user) } };
   if (restoring) {
     const release = await collection.findOne(filter, {
@@ -231,9 +425,9 @@ router.patch("/inventory/modems/release/broken", protect, authorize("ADMIN"), as
     const { releaseRequestId, technicianId, technicianName, releasedBy, brokenBy } = release;
     filter.releaseRequestId = releaseRequestId ?? { $exists: false };
     update = {
-      $unset: { ...modemReleaseFields, brokenAt: "", brokenBy: "" },
+      $unset: { ...modemReleaseFields, brokenAt: "", brokenBy: "", returnedFromCustomer: "" },
       $set: { lastRepair: {
-        technicianId, technicianName, releasedAt, releasedBy, returnedAt: brokenAt, returnedBy: brokenBy,
+        ...(releasedAt && { technicianId, technicianName, releasedAt, releasedBy }), returnedAt: brokenAt, returnedBy: brokenBy,
         fixedAt: new Date(), fixedBy: staffName(req.user)
       } },
       ...(releaseRequestId ? { $addToSet: { cancelledReleaseRequestIds: releaseRequestId } } : {})
@@ -272,6 +466,7 @@ router.post("/inventory/modems/release", ...staff, async (req, res) => {
   if (!technician) return res.status(400).json({ error: "Select an active technician." });
 
   const collection = modems();
+  const keys = serials.map(serial => serial.toUpperCase());
   const release = {
     technicianId,
     technicianName: technician.name,
@@ -279,35 +474,33 @@ router.post("/inventory/modems/release", ...staff, async (req, res) => {
     releasedAt: new Date(),
     releaseRequestId: requestId
   };
-  const results = [];
-  for (const serial of serials) {
-    const key = serial.toUpperCase();
-    const updated = await collection.findOneAndUpdate(
-      { _id: key, releasedAt: { $exists: false }, cancelledReleaseRequestIds: { $ne: requestId } },
-      { $set: release },
-      { returnDocument: "after", projection: { serial: 1 } }
-    );
-    if (updated) {
-      results.push({ serial: updated.serial, released: true });
-      continue;
-    }
-
-    const existing = await collection.findOne({ _id: key }, {
-      projection: { serial: 1, technicianId: 1, technicianName: 1, releaseRequestId: 1, releasedBy: 1, brokenAt: 1 }
-    });
-    if (!existing?.brokenAt && existing?.releaseRequestId === requestId && existing.technicianId === technicianId &&
+  await collection.updateMany({
+    _id: { $in: keys }, ...officeModemFilter,
+    cancelledReleaseRequestIds: { $ne: requestId }
+  }, { $set: release });
+  const rows = await collection.find({ _id: { $in: keys } }, {
+      projection: { serial: 1, technicianId: 1, technicianName: 1, releaseRequestId: 1, releasedBy: 1, brokenAt: 1, installedClientId: 1, pendingCustomerReturn: 1 }
+  }).toArray();
+  const byId = new Map(rows.map(row => [row._id, row]));
+  const results = serials.map((serial, index) => {
+    const existing = byId.get(keys[index]);
+    if (!existing?.brokenAt && !existing?.installedClientId && !existing?.pendingCustomerReturn &&
+        existing?.releaseRequestId === requestId && existing.technicianId === technicianId &&
         existing.releasedBy === release.releasedBy) {
-      results.push({ serial: existing.serial, released: true });
-    } else {
-      results.push({
-        serial,
-        released: false,
-        error: existing?.brokenAt ? "This modem is marked as defective." : existing?.technicianName
-          ? `Already released to ${existing.technicianName}.`
-          : existing ? "This release is closed. Start a new release to assign this modem." : "Serial not found in inventory."
-      });
+      return { serial: existing.serial, released: true };
     }
-  }
+    let error = "Serial not found in inventory.";
+    if (existing?.installedClientId || existing?.pendingCustomerReturn) {
+      error = "This modem is assigned to a customer or awaiting return.";
+    } else if (existing?.brokenAt) {
+      error = "This modem is marked as defective.";
+    } else if (existing?.technicianName) {
+      error = `Already released to ${existing.technicianName}.`;
+    } else if (existing) {
+      error = "This release is closed. Start a new release to assign this modem.";
+    }
+    return { serial, released: false, error };
+  });
   return res.json({ results });
 });
 
@@ -352,8 +545,12 @@ router.post("/inventory/supplies", ...staff, async (req, res) => {
 router.post("/inventory/supplies/receive", ...staff, async (req, res) => {
   const code = readCode(req.body?.code);
   const quantityMilli = readQuantity(req.body?.quantity);
+  const requestId = req.body?.requestId;
   if (!code || !quantityMilli) {
     return res.status(400).json({ error: "Enter an item code and a quantity greater than zero." });
+  }
+  if (requestId !== undefined && (typeof requestId !== "string" || !/^[0-9a-f]{32}$/.test(requestId))) {
+    return res.status(400).json({ error: "Invalid stock receipt request." });
   }
 
   const collection = supplies();
@@ -364,16 +561,35 @@ router.post("/inventory/supplies/receive", ...staff, async (req, res) => {
     return res.status(400).json({ error: "Enter a whole number for this unit." });
   }
 
+  const receivedBy = staffName(req.user);
+  const projection = { code: 1, name: 1, unit: 1, quantityMilli: 1 };
   const updated = await collection.findOneAndUpdate(
-    { _id: id, quantityMilli: { $lte: maximumStock - quantityMilli } },
+    {
+      _id: id, quantityMilli: { $lte: maximumStock - quantityMilli },
+      ...(requestId ? { "stockReceipts.id": { $ne: requestId } } : {})
+    },
     {
       $inc: { quantityMilli },
-      $set: { updatedAt: new Date(), updatedBy: staffName(req.user) }
+      $set: { updatedAt: new Date(), updatedBy: receivedBy },
+      ...(requestId ? { $push: { stockReceipts: { id: requestId, quantityMilli, receivedBy } } } : {})
     },
-    { returnDocument: "after", projection: { code: 1, name: 1, unit: 1, quantityMilli: 1 } }
+    { returnDocument: "after", projection }
   );
-  if (!updated) return res.status(409).json({ error: "The new quantity would exceed the stock limit." });
-  return res.json(supplyView(updated));
+  if (updated) return res.json(supplyView(updated));
+
+  if (requestId) {
+    const previous = await collection.findOne({ _id: id, "stockReceipts.id": requestId }, {
+      projection: { ...projection, stockReceipts: { $elemMatch: { id: requestId } } }
+    });
+    if (previous) {
+      const [receipt] = previous.stockReceipts;
+      if (receipt.quantityMilli === quantityMilli && receipt.receivedBy === receivedBy) {
+        return res.json(supplyView(previous));
+      }
+      return res.status(409).json({ error: "This stock receipt request was already used with different details." });
+    }
+  }
+  return res.status(409).json({ error: "The new quantity would exceed the stock limit." });
 });
 
 router.get("/inventory/supplies/issues", ...staff, async (_req, res) => {

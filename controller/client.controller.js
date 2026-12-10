@@ -7,6 +7,7 @@ const {
   replaceSmsTokens
 } = require("../services/sms.service");
 const { emitClientsChanged } = require("../services/realtime.service");
+const { findInstallableModem, linkInstalledModem, readInventoryCode } = require("../services/customer-modem.service");
 
 const { addPPPoEUser, addIpoeDisconnectScheduler, checkPPPoEUser, clearIpoeLeaseComment, updatePPPoEUser, disconnectPPPoEUser, removePPPoEActiveConnection, addDisconnectScheduler, removeScheduler, getDhcpLeaseByMacAddress, getDhcpLeasesNoComment, getDhcpLeasesWithComments, setIpoeLeaseStatic, getClientMikrotikStatus } = require("../services/mikrotik");
 const { getDisconnectAfterDueDays } = require("../services/system-settings.service");
@@ -247,6 +248,11 @@ exports.getClientById = async (req, res) => {
 
 exports.createClient = async (req, res) => {
   try {
+    const inputModem = req.body.modemSerial;
+    const modemSerial = readInventoryCode(inputModem);
+    if (!modemSerial && inputModem != null && inputModem !== "") {
+      return res.status(400).json({ error: "Enter a valid modem serial or leave the modem field blank." });
+    }
     const location = req.body.ServerLocation || "CCR2116";
     const authMode = req.body.AuthenticationMode || "";
     const nextMacAddress = req.body.MacAddress || req.body.macAddress || "";
@@ -264,6 +270,11 @@ exports.createClient = async (req, res) => {
       return res.status(400).json({
         error: "Account already exists in database"
       });
+    }
+
+    const selectedRelease = modemSerial ? await findInstallableModem(modemSerial) : null;
+    if (modemSerial && !selectedRelease) {
+      return res.status(409).json({ error: "This modem is unavailable. Choose a modem already released to a technician." });
     }
 
     // ✅ CHECK MIKROTIK DUPLICATE
@@ -348,6 +359,18 @@ exports.createClient = async (req, res) => {
       });
     }
 
+    let modemInstallation;
+    if (selectedRelease) {
+      try {
+        modemInstallation = await linkInstalledModem(
+          modemSerial, { ...data, _id: result.insertedId }, selectedRelease
+        );
+      } catch (error) {
+        console.error("CREATE CLIENT MODEM LINK ERROR:", error.message);
+        modemInstallation = "unconfirmed";
+      }
+    }
+
     emitClientsChanged({
       action: "create",
       clientId: String(result.insertedId),
@@ -356,7 +379,8 @@ exports.createClient = async (req, res) => {
 
     res.json({
       _id: result.insertedId,
-      ...data
+      ...data,
+      ...(modemInstallation && { modemInstallation })
     });
 
     await writeAuditLog({

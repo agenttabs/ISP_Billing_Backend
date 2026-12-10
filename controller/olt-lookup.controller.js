@@ -1,6 +1,9 @@
 const mongoose = require("mongoose");
 const collections = require("../config/collections");
-const { getPppActiveRows } = require("../services/mikrotik");
+const { getPppActiveRows, getDhcpLeaseByMacAddress } = require("../services/mikrotik");
+const {
+  findInstallableOltModem, getPendingModemReplacement, readInventoryCode, recordOltInstalledModem, replaceInstalledModem
+} = require("../services/customer-modem.service");
 const {
   normalizeMac,
   normalizeSn,
@@ -276,6 +279,132 @@ exports.lookupOltClient = async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 };
+
+const clientOlt = (recordInstalled) => async (req, res) => {
+  const { clientId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(clientId)) {
+    return res.status(400).json({ error: "Invalid client account." });
+  }
+
+  const expectedSerial = readInventoryCode(req.body?.serial);
+  const previousSerial = readInventoryCode(req.body?.previousSerial);
+  const expectedPort = req.body?.oltPort;
+  if (recordInstalled && (!expectedSerial || typeof expectedPort !== "string" ||
+    !/^(?:gpon|epon)-onu_\d+\/\d+\/\d+:\d+$/i.test(expectedPort))) {
+    return res.status(400).json({ error: "Check the modem in OLT Sync before recording it." });
+  }
+  if (recordInstalled && req.body?.previousSerial !== undefined &&
+    (!previousSerial || previousSerial.toUpperCase() === expectedSerial.toUpperCase())) {
+    return res.status(400).json({ error: "Choose a different modem to replace the installed modem." });
+  }
+  const unavailable = (message, macAddress) => recordInstalled
+    ? res.status(409).json({ error: message })
+    : res.json({ message, macAddress });
+
+  try {
+    const client = await mongoose.connection.db.collection(collections.clients).findOne(
+      { _id: new mongoose.Types.ObjectId(clientId) },
+      { projection: {
+        ClientName: 1, AccountName: 1, accountName: 1, AccountNumber: 1,
+        MacAddress: 1, macAddress: 1, AuthenticationMode: 1, authenticationMode: 1
+      } }
+    );
+    if (!client) return res.status(404).json({ error: "Client account was not found." });
+
+    const staff = req.user.username || req.user.name || String(req.user.id || "");
+    const finishInstall = (outcome) => {
+      if (outcome === "linked") return res.status(204).end();
+      return unavailable(outcome === "client-has-modem"
+        ? "This client already has an installed modem."
+        : "The modem assignment or inventory status changed. Reload the client and check the modem again.");
+    };
+    if (recordInstalled) {
+      const installed = await mongoose.connection.db.collection(collections.inventoryModems)
+        .findOne({ installedClientId: String(client._id) }, { projection: { installationSource: 1, replacedModemSerial: 1 } });
+      const oldId = previousSerial?.toUpperCase();
+      if (installed?._id === expectedSerial.toUpperCase() && installed.installationSource === "olt" &&
+        (!oldId || installed.replacedModemSerial === oldId)) return res.status(204).end();
+      if (installed && installed._id !== oldId) return unavailable("This client already has a different installed modem.");
+
+      if (oldId) {
+        const pending = await getPendingModemReplacement(String(client._id));
+        if (pending?.serial.toUpperCase() === expectedSerial.toUpperCase() &&
+          pending.replacementReservation.previousSerial === oldId &&
+          pending.replacementReservation.oltDetails?.oltInstallation.port.toLowerCase() === expectedPort.toLowerCase()) {
+          return finishInstall(await replaceInstalledModem({ serial: expectedSerial, previousSerial, client, staff }));
+        }
+        if (!installed) return unavailable("The previous modem is no longer assigned to this client.");
+      }
+    }
+
+    const account = String(client.AccountName || client.accountName || "").trim().toLowerCase();
+    const authMode = String(client.AuthenticationMode || client.authenticationMode || "").trim().toUpperCase();
+    let macAddress = "";
+    if (authMode === "IPOE") {
+      const savedMac = normalizeMac(client.MacAddress || client.macAddress);
+      const lease = savedMac && await getDhcpLeaseByMacAddress(savedMac);
+      macAddress = normalizeMac(lease?.macAddress);
+    } else if (account) {
+      const activeRows = await getPppActiveRows();
+      const matches = [...new Set(activeRows
+        .filter((row) => String(row.name || "").trim().toLowerCase() === account)
+        .map(getActiveMac).filter(Boolean))];
+      if (matches.length > 1) {
+        return unavailable("MikroTik returned more than one active MAC for this account.");
+      }
+      macAddress = matches[0] || "";
+    }
+
+    if (!macAddress) {
+      return unavailable(authMode === "IPOE"
+        ? "MikroTik has no matching DHCP lease for this client's MAC."
+        : "MikroTik has no active PPPoE session with a MAC for this account.");
+    }
+
+    const { macMatch, onuMatch, ambiguous } = await runLiveOltLookup({ macAddress, macCheckOnly: true });
+    if (!macMatch) {
+      return unavailable(ambiguous
+        ? "The OLT reported this MAC on multiple ONU ports."
+        : "The OLT did not report an ONU for this exact MikroTik MAC.", macAddress);
+    }
+
+    const oltPort = macMatch.oltPort;
+    const onu = {
+      technology: oltPort.toLowerCase().startsWith("epon-onu_") ? "EPON" : "GPON",
+      oltPort,
+      serial: onuMatch?.authInfo || "",
+      model: (onuMatch?.onuType || "").slice(0, 100),
+      onuMac: normalizeMac(onuMatch?.macAddress)
+    };
+    const inventoryMatch = await findInstallableOltModem(onu);
+    if (!recordInstalled) return res.json({ macAddress, onu, inventoryMatch });
+    if (!inventoryMatch.modem) return unavailable(inventoryMatch.message);
+    if (oltPort.toLowerCase() !== expectedPort.toLowerCase() ||
+      inventoryMatch.modem.serial.toUpperCase() !== expectedSerial.toUpperCase()) {
+      return unavailable("The OLT or inventory details changed. Open OLT Sync and check the modem again.");
+    }
+
+    if (previousSerial) {
+      if (inventoryMatch.recordInstalled) {
+        return unavailable("Release the replacement modem to a technician before assigning it.");
+      }
+      return finishInstall(await replaceInstalledModem({
+        serial: inventoryMatch.modem.serial, previousSerial, client, staff, olt: { onu, macAddress }
+      }));
+    }
+    return finishInstall(await recordOltInstalledModem({
+      modem: inventoryMatch.modem, onu, macAddress, client,
+      create: !inventoryMatch.matchedBy, released: !inventoryMatch.recordInstalled,
+      staff
+    }));
+  } catch (error) {
+    console.error("Client OLT check failed:", error.message);
+    return res.status(502).json({ error: "Could not check MikroTik or the OLT. Try again." });
+  }
+};
+
+exports.checkClientOlt = clientOlt(false);
+exports.installClientOltModem = clientOlt(true);
 
 exports.getOltOnuStatus = async (req, res) => {
   try {

@@ -10,38 +10,13 @@ const normalizeAmount = (value) =>
     .replace(/[^0-9.\-]/g, "")
     .trim();
 
-const formatLogDate = (value) => {
-  if (!value) {
-    const now = new Date();
-    return `${now.getFullYear()}/${now.getMonth() + 1}/${now.getDate()}`;
-  }
-
-  const isoDate = String(value).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
-    const [year, month, day] = isoDate.split("-");
-    return `${Number(year)}/${Number(month)}/${Number(day)}`;
-  }
-
-  const date = new Date(value);
-  if (!Number.isNaN(date.getTime())) {
-    return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
-  }
-
-  const plain = String(value).trim();
-  if (/^\d{4}\/\d{1,2}\/\d{1,2}$/.test(plain)) {
-    return plain;
-  }
-
-  return plain;
-};
-
-const getTodayLogDate = () => {
+const getTodayLogDate = (now = new Date()) => {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: APP_TIME_ZONE,
     year: "numeric",
     month: "numeric",
     day: "numeric"
-  }).formatToParts(new Date());
+  }).formatToParts(now);
 
   const dateParts = Object.fromEntries(
     parts
@@ -62,7 +37,20 @@ const getActor = (req) => ({
 const getActorDisplay = (actor) =>
   actor.name || actor.username || actor.id || "admin";
 
-const buildExpenseAccessFilter = (actor) => {
+const getAdminLogDate = (req) => {
+  if (getActor(req).type !== "ADMIN" || req.body?.LogDate == null || req.body.LogDate === "") return undefined;
+
+  const match = typeof req.body.LogDate === "string" &&
+    req.body.LogDate.trim().match(/^(\d{4})([-/])(\d{1,2})\2(\d{1,2})$/);
+  if (!match) return null;
+  const [, year, , month, day] = match;
+  const iso = `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+  const parsed = new Date(`${iso}T00:00:00Z`);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== iso) return null;
+  return `${year}/${Number(month)}/${Number(day)}`;
+};
+
+const buildExpenseAccessFilter = (actor, serverLogDate = getTodayLogDate()) => {
   if (actor.type === "ADMIN") {
     return {};
   }
@@ -81,21 +69,19 @@ const buildExpenseAccessFilter = (actor) => {
       { CreatedById: { $in: ownerIds } },
       { InChargeId: { $in: ownerIds } }
     ],
-    ...(actor.type === "CASHIER" && { LogDate: getTodayLogDate() })
+    ...(actor.type === "CASHIER" && { LogDate: serverLogDate })
   };
 };
 
 const buildExpensePayload = (body, req) => {
   const actor = getActor(req);
   const actorDisplay = getActorDisplay(actor);
-  const isCashier = actor.type === "CASHIER";
 
   return {
     Name: String(body?.Name || "").trim(),
     Type: String(body?.Type || "").trim(),
     Amount: normalizeAmount(body?.Amount),
     Invoice: String(body?.Invoice || "").trim(),
-    LogDate: isCashier ? getTodayLogDate() : formatLogDate(body?.LogDate),
     Docs: String(body?.Docs || "").trim(),
     TechnicianId: String(body?.TechnicianId || body?.technicianId || "").trim(),
     TechnicianName: String(body?.TechnicianName || body?.technicianName || "").trim(),
@@ -118,7 +104,8 @@ const validateExpensePayload = (payload) => {
 
 exports.getExpenses = async (req, res) => {
   try {
-    const filter = buildExpenseAccessFilter(getActor(req));
+    const serverLogDate = getTodayLogDate();
+    const filter = buildExpenseAccessFilter(getActor(req), serverLogDate);
     const collection = mongoose.connection.db.collection(collections.expense);
     if (req.query.page === undefined) {
       const rows = await collection.find(filter).sort({ createdAt: -1, LogDate: -1 }).toArray();
@@ -154,7 +141,7 @@ exports.getExpenses = async (req, res) => {
       .maxTimeMS(15_000)
       .toArray();
 
-    return res.json({ rows: rows.slice(0, pageSize), hasNextPage: rows.length > pageSize });
+    return res.json({ rows: rows.slice(0, pageSize), hasNextPage: rows.length > pageSize, serverLogDate });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -162,10 +149,14 @@ exports.getExpenses = async (req, res) => {
 
 exports.createExpense = async (req, res) => {
   try {
+    const recordedAt = new Date();
+    const adminLogDate = getAdminLogDate(req);
+    if (adminLogDate === null) return res.status(400).json({ error: "Enter a valid expense date." });
     const payload = {
       ...buildExpensePayload(req.body, req),
-      createdAt: new Date(),
-      updatedAt: new Date()
+      LogDate: adminLogDate || getTodayLogDate(recordedAt),
+      createdAt: recordedAt,
+      updatedAt: recordedAt
     };
     const validationError = validateExpensePayload(payload);
 
@@ -216,8 +207,11 @@ exports.updateExpense = async (req, res) => {
       return res.status(404).json({ error: "Expense not found." });
     }
 
+    const adminLogDate = getAdminLogDate(req);
+    if (adminLogDate === null) return res.status(400).json({ error: "Enter a valid expense date." });
     const payload = {
       ...buildExpensePayload(req.body, req),
+      ...(adminLogDate && { LogDate: adminLogDate }),
       updatedAt: new Date()
     };
     const validationError = validateExpensePayload(payload);

@@ -6,6 +6,20 @@ const { protect, authorize } = require("../middleware/auth.middleware");
 const router = express.Router();
 
 router.get(
+  "/olt-lookup/client/:clientId",
+  protect,
+  authorize("ADMIN", "CASHIER"),
+  controller.checkClientOlt
+);
+
+router.post(
+  "/olt-lookup/client/:clientId",
+  protect,
+  authorize("ADMIN", "CASHIER"),
+  controller.installClientOltModem
+);
+
+router.get(
   "/olt-lookup",
   protect,
   authorize("ADMIN", "CASHIER"),

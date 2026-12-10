@@ -1095,7 +1095,7 @@ const runDumpOltOnuSummary = () => {
   };
 };
 
-const runLiveOltLookup = async ({ macAddress, authInfo, technology }) => {
+const runLiveOltLookup = async ({ macAddress, authInfo, technology, macCheckOnly = false }) => {
   const config = getOltConfig();
 
   if (!config.host || !config.username || !config.password) {
@@ -1133,13 +1133,14 @@ const runLiveOltLookup = async ({ macAddress, authInfo, technology }) => {
     macRows = parseMacRows(macOutput);
 
     const normalizedMacMatchKey = getMacMatchKey(normalizedMac);
-    let macMatch = normalizedMac
-      ? macRows.find((row) => row.macAddress === normalizedMac && row.vlan === "100") ||
-        macRows.find((row) => getMacMatchKey(row.macAddress) === normalizedMacMatchKey && row.vlan === "100") ||
-        macRows.find((row) => row.macAddress === normalizedMac) ||
-        macRows.find((row) => getMacMatchKey(row.macAddress) === normalizedMacMatchKey) ||
-        null
-      : null;
+    const exactMatches = (rows) => new Map(rows
+      .filter((row) => row.macAddress === normalizedMac)
+      .map((row) => [row.oltPort.toLowerCase(), row]));
+    const exactPorts = macCheckOnly ? exactMatches(macRows) : null;
+    if (exactPorts?.size > 1) return { ambiguous: true };
+    let macMatch = macCheckOnly
+      ? exactPorts.values().next().value || null
+      : findMacMatch(macRows, normalizedMac);
 
     const normalizedTechnology = String(technology || "").trim().toLowerCase();
     const configuredPorts = normalizedTechnology
@@ -1147,7 +1148,9 @@ const runLiveOltLookup = async ({ macAddress, authInfo, technology }) => {
           String(port || "").toLowerCase().startsWith(`${normalizedTechnology}-olt`)
         )
       : config.baseInfoPorts;
-    const portsToScan = new Set(configuredPorts);
+    const portsToScan = new Set(macCheckOnly
+      ? (macMatch ? [] : configuredPorts.filter((port) => port.startsWith("epon-olt")))
+      : configuredPorts);
     if (macMatch?.oltPort) {
       const ponPort = toPonPort(macMatch.oltPort);
       if (ponPort) portsToScan.add(ponPort);
@@ -1165,7 +1168,7 @@ const runLiveOltLookup = async ({ macAddress, authInfo, technology }) => {
       : null;
 
     if (!onuMatch && macMatch?.oltPort) {
-      onuMatch = onuRows.find((row) => row.oltPort === macMatch.oltPort) || null;
+      onuMatch = onuRows.find((row) => row.oltPort.toLowerCase() === macMatch.oltPort.toLowerCase()) || null;
     }
 
     if (!macMatch && onuMatch?.oltPort) {
@@ -1176,8 +1179,11 @@ const runLiveOltLookup = async ({ macAddress, authInfo, technology }) => {
     }
 
     if (!macMatch && normalizedMac) {
-      const eponStateMatch =
-        onuRows.find((row) => row.macAddress === normalizedMac) ||
+      const eponPorts = macCheckOnly ? exactMatches(onuRows) : null;
+      if (eponPorts?.size > 1) return { ambiguous: true };
+      const eponStateMatch = macCheckOnly
+        ? eponPorts.values().next().value || null
+        : onuRows.find((row) => row.macAddress === normalizedMac) ||
         onuRows.find((row) => getMacMatchKey(row.macAddress) === normalizedMacMatchKey) ||
         null;
 
@@ -1192,6 +1198,8 @@ const runLiveOltLookup = async ({ macAddress, authInfo, technology }) => {
         };
       }
     }
+
+    if (macCheckOnly) return { macMatch, onuMatch };
 
     let fiber = {
       fiberRead: "",

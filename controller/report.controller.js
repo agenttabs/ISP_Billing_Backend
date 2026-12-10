@@ -366,13 +366,57 @@ const normalizeActorToken = (value) =>
     .toLowerCase()
     .replace(/[^a-z0-9]/g, "");
 
-const buildTodayDateOrFilter = (...fieldNames) => {
-  const { start, end } = getTodayRange();
-  const clauses = fieldNames.map((fieldName) => ({
-    [fieldName]: { $gte: start, $lte: end }
-  }));
+const cashMethodPattern = /^\s*CASH\s*$/i;
+const cashCollectionMethod = {
+  $or: [{ MOP: cashMethodPattern }, { MOP: { $in: [null, ""] }, PaymentMethod: cashMethodPattern }]
+};
+const isCashCollection = (row) => cashMethodPattern.test(row.MOP || row.PaymentMethod || "");
 
-  return clauses.length === 1 ? clauses[0] : { $or: clauses };
+const manilaDateFormatter = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila" });
+const isoDayPattern = /^\d{4}-\d{2}-\d{2}(?:$|T)/;
+const getCollectionDateKey = (row) => {
+  if (!isCashCollection(row)) return "";
+  const paymentDate = row.PaymentDate;
+  if (typeof paymentDate === "string" && isoDayPattern.test(paymentDate)) return paymentDate.slice(0, 10);
+  const date = paymentDate instanceof Date
+    ? paymentDate
+    : new Date(row.TransactionDate || row.createdAt || NaN);
+  return Number.isFinite(date.getTime()) ? manilaDateFormatter.format(date) : "";
+};
+
+const buildCollectionDateFilter = (startDay, endDay) => {
+  if (!startDay && !endDay) return {};
+  const nextDay = endDay
+    ? new Date(Date.parse(`${endDay}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)
+    : "";
+  const calendarRange = { ...(startDay && { $gte: startDay }), ...(nextDay && { $lt: nextDay }) };
+  const timeRange = {
+    ...(startDay && { $gte: new Date(`${startDay}T00:00:00+08:00`) }),
+    ...(nextDay && { $lt: new Date(`${nextDay}T00:00:00+08:00`) })
+  };
+  return { $or: [
+    { PaymentDate: { ...calendarRange, $regex: isoDayPattern } },
+    { PaymentDate: timeRange },
+    {
+      $nor: [{ PaymentDate: { $type: "date" } }, { PaymentDate: isoDayPattern }],
+      $or: [{ TransactionDate: timeRange }, { TransactionDate: { $in: [null, ""] }, createdAt: timeRange }]
+    }
+  ] };
+};
+
+const buildCollectionReportFilter = ({ startDate, endDate, today = false, includePaymentDate = false }) => {
+  const manilaDay = today ? getManilaTodayStart().toISOString().slice(0, 10) : "";
+  const { start, end } = today ? getTodayRange() : {
+    start: startDate && new Date(`${startDate}T00:00:00`),
+    end: endDate && new Date(`${endDate}T23:59:59.999`)
+  };
+  if (!start && !end) return {};
+  const transactionRange = { ...(start && { $gte: start }), ...(end && { $lte: end }) };
+  const nonCashDates = ["TransactionDate", "createdAt", ...(includePaymentDate ? ["PaymentDate"] : [])];
+  return { $or: [
+    { $and: [cashCollectionMethod, buildCollectionDateFilter(manilaDay || startDate, manilaDay || endDate)] },
+    { $nor: [cashCollectionMethod], $or: nonCashDates.map((field) => ({ [field]: transactionRange })) }
+  ] };
 };
 
 const getTodayExpenseLogDateValues = () => {
@@ -908,12 +952,10 @@ const getDashboardActorFilter = (req) => {
   ].filter(Boolean);
   const actorType = String(req.user?.type || req.user?.role || "").trim().toUpperCase();
   const { start, end } = getTodayRange();
-
   return (row) => {
-    const transactionDate = getEarningTransactionDateValue(row);
-
-    if (!(transactionDate >= start && transactionDate <= end)) {
-      return false;
+    if (!isCashCollection(row)) {
+      const date = getEarningTransactionDateValue(row);
+      if (!(date >= start && date <= end)) return false;
     }
 
     if (actorType === "ADMIN") {
@@ -1076,7 +1118,7 @@ const getDashboardPaymentTotalsFromEarnings = async (db) => {
   const rows = await db
     .collection(collections.earnings)
     .aggregate([
-      { $match: buildTodayDateOrFilter("TransactionDate", "createdAt") },
+      { $match: buildCollectionReportFilter({ today: true }) },
       {
         $project: {
           method: { $toUpper: { $ifNull: ["$MOP", "$PaymentMethod"] } },
@@ -1140,6 +1182,7 @@ const buildDashboardCollectionRows = (rows = [], method) => {
       return {
         rowId: String(row._id || row.Invoice || row.AccountNumber || Math.random()),
         transactionDate: getEarningTransactionDateValue(row),
+        collectionDate: getCollectionDateKey(row),
         transferDate:
           matchingLines
             .map((line) => normalizeCommentValue(line.TransferDate))
@@ -1165,14 +1208,6 @@ const buildDashboardCollectionRows = (rows = [], method) => {
     })
     .filter(Boolean)
     .sort((a, b) => b.transactionDate - a.transactionDate);
-};
-
-const formatPrDate = (date) => {
-  const targetDate = new Date(date || Date.now());
-  const year = String(targetDate.getFullYear()).slice(-2);
-  const month = String(targetDate.getMonth() + 1).padStart(2, "0");
-  const day = String(targetDate.getDate()).padStart(2, "0");
-  return `${year}${month}${day}`;
 };
 
 const generateRandomPrNumber = (datePart) => {
@@ -1363,7 +1398,7 @@ exports.getDashboardCollectionList = async (req, res) => {
     }
 
     const db = mongoose.connection.db;
-    const todayPaymentFilter = buildTodayDateOrFilter("TransactionDate", "createdAt", "PaymentDate");
+    const todayPaymentFilter = buildCollectionReportFilter({ today: true, includePaymentDate: true });
     const [earningsRows, printRows] = await Promise.all([
       db.collection(collections.earnings).find(todayPaymentFilter).toArray(),
       db.collection(collections.print).find(todayPaymentFilter).toArray()
@@ -1851,11 +1886,21 @@ exports.getTransactions = async (req, res) => {
 
 exports.createTransaction = async (req, res) => {
   try {
-    const normalizedPaymentFields = getTopLevelPaymentFields(req.body);
+    const recordedAt = new Date();
+    const paymentDate = manilaDateFormatter.format(recordedAt);
+    const { ExpectedPaymentDate, ...body } = req.body;
+    if (ExpectedPaymentDate && ExpectedPaymentDate !== paymentDate) {
+      return res.status(409).json({
+        code: "PAYMENT_DATE_CHANGED",
+        error: "The server payment date changed. Refresh the receipt number before saving.",
+        paymentDate
+      });
+    }
+    const normalizedPaymentFields = getTopLevelPaymentFields(body);
     const { PaymentBreakdown, ...topLevelPaymentFields } = normalizedPaymentFields;
     const actor = getRequestActor(req);
     const payload = {
-      ...req.body,
+      ...body,
       ...topLevelPaymentFields,
       ClientId: req.body.ClientId || "",
       Type: req.body.Type || "Payment",
@@ -1865,13 +1910,12 @@ exports.createTransaction = async (req, res) => {
       Cashier: actor.display || "",
       CashierId: actor.id || "",
       Verified: typeof req.body.Verified === "boolean" ? req.body.Verified : false,
-      TransactionDate: req.body.TransactionDate
-        ? new Date(req.body.TransactionDate)
-        : new Date(),
-      PaymentDate: req.body.PaymentDate ? new Date(req.body.PaymentDate) : undefined,
+      TransactionDate: recordedAt,
+      PaymentDate: new Date(`${paymentDate}T00:00:00Z`),
       DueDate: req.body.DueDate ? new Date(req.body.DueDate) : undefined,
-      createdAt: req.body.createdAt ? new Date(req.body.createdAt) : new Date(),
-      updatedAt: new Date()
+      ...(req.body.IsReconnectPayment && { ReconnectedAt: recordedAt }),
+      createdAt: recordedAt,
+      updatedAt: recordedAt
     };
 
     const result = await mongoose.connection.db
@@ -1910,6 +1954,28 @@ exports.createTransaction = async (req, res) => {
 
 exports.createEarning = async (req, res) => {
   try {
+    const db = mongoose.connection.db;
+    const printCollection = db.collection(collections.print);
+    const suppliedPrintId = req.body.PrintId;
+    let printId = null;
+    let receipt = null;
+    if (suppliedPrintId) {
+      if (!ObjectId.isValid(String(suppliedPrintId))) {
+        return res.status(400).json({ error: "Invalid payment receipt ID." });
+      }
+      printId = new ObjectId(String(suppliedPrintId));
+      receipt = await printCollection.findOne({ _id: printId }, {
+        projection: { TransactionDate: 1, PaymentDate: 1, createdAt: 1 }
+      });
+      if (!receipt) return res.status(409).json({ error: "Save the payment receipt before adding its earnings." });
+    }
+    const recordedAt = new Date();
+    const transactionDate = receipt
+      ? new Date(receipt.TransactionDate || receipt.createdAt || recordedAt)
+      : recordedAt;
+    const dateParts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Manila", month: "long", day: "2-digit", year: "numeric"
+    }).formatToParts(transactionDate).map(({ type, value }) => [type, value]));
     const actor = getRequestActor(req);
     const receiptImagePath = storeReceiptImageFile(
       req.body.ReceiptImage,
@@ -1925,26 +1991,38 @@ exports.createEarning = async (req, res) => {
       CreatedById: actor.id || "",
       Cashier: actor.display || "",
       CashierId: actor.id || "",
-      TransactionDate: req.body.TransactionDate
-        ? new Date(req.body.TransactionDate)
-        : new Date(),
-      createdAt: req.body.createdAt ? new Date(req.body.createdAt) : new Date(),
-      updatedAt: new Date()
+      TransactionDate: transactionDate,
+      PaymentDate: receipt?.PaymentDate instanceof Date
+        ? manilaDateFormatter.format(receipt.PaymentDate)
+        : receipt?.PaymentDate || manilaDateFormatter.format(transactionDate),
+      Month: dateParts.month,
+      Day: dateParts.day,
+      Year: dateParts.year,
+      createdAt: recordedAt,
+      updatedAt: recordedAt
     };
 
-    const result = await mongoose.connection.db
-      .collection(collections.earnings)
-      .insertOne(payload);
+    const earningCollection = db.collection(collections.earnings);
+    const result = await earningCollection.insertOne(payload);
 
-    if (payload.PrintId && ObjectId.isValid(String(payload.PrintId))) {
-      await mongoose.connection.db.collection(collections.print).updateOne(
-        { _id: new ObjectId(String(payload.PrintId)) },
-        {
-          $addToSet: { EarningIds: result.insertedId },
-          $inc: { LinkedEarningCount: 1 },
-          $set: { updatedAt: new Date() }
+    if (printId) {
+      try {
+        const link = await printCollection.updateOne(
+          { _id: printId },
+          {
+            $addToSet: { EarningIds: result.insertedId },
+            $inc: { LinkedEarningCount: 1 },
+            $set: { updatedAt: new Date() }
+          }
+        );
+        if (!link.matchedCount) {
+          await earningCollection.deleteOne({ _id: result.insertedId });
+          return res.status(409).json({ error: "The payment receipt changed before the earnings were saved." });
         }
-      );
+      } catch (error) {
+        await earningCollection.deleteOne({ _id: result.insertedId });
+        throw error;
+      }
     }
 
     res.status(201).json({
@@ -2030,18 +2108,11 @@ exports.rollbackPaymentSave = async (req, res) => {
 
 exports.getNextPaymentReceiptNumber = async (req, res) => {
   try {
-    const requestedDate = req.query.date
-      ? new Date(`${req.query.date}T00:00:00`)
-      : new Date();
-
-    if (Number.isNaN(requestedDate.getTime())) {
-      return res.status(400).json({ error: "Invalid payment date." });
-    }
-
+    const paymentDate = manilaDateFormatter.format(new Date());
     const db = mongoose.connection.db;
     const printCollection = db.collection(collections.print);
     const earningsCollection = db.collection(collections.earnings);
-    const datePart = formatPrDate(requestedDate);
+    const datePart = paymentDate.slice(2).replaceAll("-", "");
     const receiptPrefix = `PR-${datePart}-`;
     const invoicePrefix = `SI-${datePart}-`;
 
@@ -2117,7 +2188,7 @@ exports.getNextPaymentReceiptNumber = async (req, res) => {
     res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
     res.set("Pragma", "no-cache");
     res.set("Expires", "0");
-    res.json({ receiptNumber: nextNumber });
+    res.json({ receiptNumber: nextNumber, paymentDate });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2298,46 +2369,17 @@ exports.getEarnings = async (req, res) => {
     const printCollection = db.collection(collections.print);
     const userType = String(req.user.type || req.user.role || "").toUpperCase();
     const cashierDashboard = userType === "CASHIER" && req.query.view === "dashboard";
-    let rangeStart = null;
-    let rangeEnd = null;
-
-    if (userType === "CASHIER") {
-      const range = getTodayRange();
-      rangeStart = range.start;
-      rangeEnd = range.end;
-    } else if (req.query.startDate || req.query.endDate) {
-      rangeStart = req.query.startDate
-        ? new Date(`${req.query.startDate}T00:00:00`)
-        : null;
-      rangeEnd = req.query.endDate
-        ? new Date(`${req.query.endDate}T23:59:59.999`)
-        : null;
+    const { startDate, endDate } = req.query;
+    if (userType !== "CASHIER" && [startDate, endDate].some((day) => day !== undefined &&
+      (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) ||
+        new Date(day).toISOString().slice(0, 10) !== day))) {
+      return res.status(400).json({ error: "Enter a valid collection date range." });
     }
-
-    const buildRangeClause = (fieldName) => {
-      const clause = {};
-      if (rangeStart) {
-        clause.$gte = rangeStart;
-      }
-      if (rangeEnd) {
-        clause.$lte = rangeEnd;
-      }
-      return Object.keys(clause).length ? { [fieldName]: clause } : null;
-    };
-
-    const earningsFilter = {};
-    const earningsRangeClauses = [
-      buildRangeClause("TransactionDate"),
-      buildRangeClause("createdAt")
-    ].filter(Boolean);
-
-    if (earningsRangeClauses.length === 1) {
-      Object.assign(earningsFilter, earningsRangeClauses[0]);
-    } else if (earningsRangeClauses.length > 1) {
-      earningsFilter.$or = earningsRangeClauses;
-    }
+    const earningsFilter = buildCollectionReportFilter({ startDate, endDate, today: userType === "CASHIER" });
 
     const earningsProjection = {
+      PaymentDate: 1,
+      PaymentMethod: 1,
       TransactionDate: 1,
       createdAt: 1,
       Invoice: 1,
@@ -2372,7 +2414,8 @@ exports.getEarnings = async (req, res) => {
 
     if (cashierDashboard) {
       const rows = await earningsCollection.find(earningsFilter, { projection: earningsProjection }).toArray();
-      return res.json(rows.filter(getDashboardActorFilter(req)));
+      return res.json(rows.filter(getDashboardActorFilter(req))
+        .map((row) => ({ ...row, CollectionDate: getCollectionDateKey(row) })));
     }
 
     const reportProjection = {
@@ -2510,7 +2553,9 @@ exports.getEarnings = async (req, res) => {
       };
     };
 
-    let filteredEarnings = earnings.map(enrichEarningVerification);
+    let filteredEarnings = earnings.map((row) => ({
+      ...enrichEarningVerification(row), CollectionDate: getCollectionDateKey(row)
+    }));
     if (userType === "CASHIER") {
       filteredEarnings = filteredEarnings.filter(getDashboardActorFilter(req));
     }
